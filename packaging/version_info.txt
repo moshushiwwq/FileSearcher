@@ -1,7 +1,7 @@
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 6, 7, 0),
-    prodvers=(1, 6, 7, 0),
+    filevers=(1, 6, 8, 0),
+    prodvers=(1, 6, 8, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -17,11 +17,11 @@ VSVersionInfo(
           [
             StringStruct('CompanyName', 'FileSearcher'),
             StringStruct('FileDescription', '文件搜索 - 本地文件搜索与变更追踪'),
-            StringStruct('FileVersion', '1.6.7'),
+            StringStruct('FileVersion', '1.6.8'),
             StringStruct('InternalName', 'FileSearcher'),
             StringStruct('OriginalFilename', 'FileSearcher.exe'),
             StringStruct('ProductName', '文件搜索'),
-            StringStruct('ProductVersion', '1.6.7'),
+            StringStruct('ProductVersion', '1.6.8'),
             StringStruct('Comments', '作者：魔术师')
           ]
         )

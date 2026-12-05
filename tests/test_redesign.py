@@ -968,7 +968,12 @@ class TabChromeTests(_Base):
         button = tabs.tabBar().tabButton(index, QTabBar.ButtonPosition.RightSide)
         self.assertIsNotNone(button)
         self.assertFalse(button.icon().isNull(), "关闭按钮没有图标")
-        self.assertIn("×", button.text())
+        # 只保留右侧的一个图标：文字按钮会让标签上出现两个“叉”。
+        self.assertEqual(button.text(), "")
+        # 左侧不能再有第二个关闭按钮。
+        self.assertIsNone(
+            tabs.tabBar().tabButton(index, QTabBar.ButtonPosition.LeftSide)
+        )
 
     def test_tab_titles_are_never_elided(self) -> None:
         long_term = "一个很长很长很长很长很长很长的关键字"
@@ -990,6 +995,74 @@ class TabChromeTests(_Base):
         text = tabs.tabText(tabs.index_of(run.key))
         self.assertTrue(text.endswith("0 条") or "条" in text, text)
         self.assertNotIn("…", text)
+
+    def test_no_blank_placeholder_tab_when_task_exists(self) -> None:
+        """有结果标签页时，标签栏里不能多出一个空白的占位标签页。"""
+
+        (self.root / "a.txt").write_text("a", encoding="utf-8")
+        self.window.root_edit.setText(str(self.root))
+        self.window.query_edit.setText("txt")
+        self.window.start_search()
+        run = self.window._runs[self.window.results_tabs.current_key()]
+        loop = QEventLoop()
+        QTimer.singleShot(15000, loop.quit)
+        run.worker.finished.connect(loop.quit)
+        loop.exec()
+        QTest.qWait(250)
+        self.app.processEvents()
+
+        bar = self.window.results_tabs.tabBar()
+        self.assertEqual(bar.count(), 1, "结果出来后又多了一个标签页")
+        for index in range(bar.count()):
+            self.assertTrue(
+                bar.tabText(index).strip(), f"标签 {index} 是空白的"
+            )
+            self.assertTrue(str(bar.tabData(index) or "").strip())
+
+        # 关掉所有任务后，标签栏收起、提示文字显示，标签数归零。
+        self.window._remove_run(run.key)
+        self.app.processEvents()
+        self.assertEqual(self.window.results_tabs.count(), 0)
+        self.assertFalse(bar.isVisible())
+        self.assertTrue(self.window.results_placeholder_label.isVisible())
+
+    def test_removing_title_leaves_no_blank_area(self) -> None:
+        """去掉“搜索结果”标题后，页面上不应残留一整块空白。"""
+
+        (self.root / "a.txt").write_text("a", encoding="utf-8")
+        self.window.root_edit.setText(str(self.root))
+        self.window.query_edit.setText("txt")
+        self.window.start_search()
+        run = self.window._runs[self.window.results_tabs.current_key()]
+        loop = QEventLoop()
+        QTimer.singleShot(15000, loop.quit)
+        run.worker.finished.connect(loop.quit)
+        loop.exec()
+        QTest.qWait(250)
+        self.app.processEvents()
+
+        page = self.window.results_page
+        layout = page.scroll_area.widget().layout()
+        # 筛选行与统计行之间的空白只能是布局间距（8px），不能再多。
+        filter_button = self.window.result_filter_button
+        stats_pill = self.window.stat_values["total"].parent()
+        gap = (
+            stats_pill.mapToGlobal(stats_pill.rect().topLeft()).y()
+            - (
+                filter_button.mapToGlobal(filter_button.rect().topLeft()).y()
+                + filter_button.height()
+            )
+        )
+        self.assertLessEqual(gap, 12, f"筛选行下方残留 {gap}px 空白")
+        # 布局里不能有隐藏但占位的控件。
+        for index in range(layout.count()):
+            item = layout.itemAt(index)
+            widget = item.widget() if item is not None else None
+            if widget is not None:
+                self.assertTrue(
+                    widget.isVisible() or widget.height() == 0,
+                    f"{widget.objectName()} 隐藏但仍占 {widget.height()}px",
+                )
 
 
 class ScheduledTaskTabTests(_Base):

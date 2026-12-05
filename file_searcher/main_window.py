@@ -1397,7 +1397,7 @@ class RunTabs(QTabWidget):
         self.setObjectName("RunTabs")
         self.setDocumentMode(True)
         self.setMovable(False)
-        self.setTabsClosable(True)
+        self.setTabsClosable(False)
         self.setUsesScrollButtons(True)
         # 任务标签页的名称一律完整显示，挤不下时出现左右滚动按钮。
         self.setElideMode(Qt.TextElideMode.ElideNone)
@@ -1447,9 +1447,9 @@ class RunTabs(QTabWidget):
         button.setToolTip(text)
         button.setIcon(self._close_icon)
         button.setIconSize(QSize(11, 11))
-        # 同时给一行文字：个别主题下标准图标可能渲染不出来，此时仍能看到“×”。
-        button.setText("×")
-        button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        # 只画右边的“叉”图标。之前同时设置了文字 "×"，图标 + 文字会并排
+        # 出现，看起来像标签页上有两个删除图标。
+        button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         button.setAutoRaise(True)
         button.setCursor(Qt.CursorShape.ArrowCursor)
         return button
@@ -1464,23 +1464,24 @@ class RunTabs(QTabWidget):
             bar.setTabToolTip(index, title)
 
     def apply_tab_close_buttons(self) -> None:
-        """给每个可关闭的标签页换上“看得到的叉”。
+        """给每个可关闭的标签页装上“看得到的叉”，占位标签页不装。
 
-        样式表接管 QTabBar 之前，Qt 自己创建的关闭按钮带标准图标；一旦 qss
-        写了 ``QTabBar::close-button``，Qt 会换成没有图标的按钮绘制，叉就
-        变成空白。这里把样式表建出来的空按钮换成带图标的自绘按钮。
+        Qt 的 ``setTabsClosable(True)`` 会给**每一个**标签页（包括隐蔽的
+        占位页）自动创建没有图标的关闭按钮；一旦 qss 写了
+        ``QTabBar::close-button``，这些按钮就只剩空白块。这里改为自己管理：
+        只有真正的任务标签页在右侧放一个带图标的关闭按钮。
         """
 
         bar = self.tabBar()
         position = QTabBar.ButtonPosition.RightSide
         for index in range(self.count()):
-            if not str(bar.tabData(index) or ""):
-                # 占位标签页（暂无任务）不可关闭，也不显示。
-                continue
-            # 只替换“没有图标”的按钮；已经装过的不重复重建。
-            # 注意不要在这里做 isinstance 之类的 Python 子类判断：样式表
-            # 创建的是 C++ 侧的 QAbstractButton，Python 包装类并不稳定。
+            key = str(bar.tabData(index) or "")
             button = bar.tabButton(index, position)
+            if not key:
+                # 占位页（没有任务名）不可关闭，也不显示任何按钮。
+                if button is not None:
+                    bar.setTabButton(index, position, None)
+                continue
             if button is not None:
                 try:
                     if not button.icon().isNull():
@@ -1608,6 +1609,49 @@ class RunTabs(QTabWidget):
             corner.show()
         if self.stop_button is not None:
             self.stop_button.setEnabled(bool(self.current_key()))
+
+    # ---- empty-state overlay ------------------------------------------------
+    def set_empty_overlay(self, label: QLabel) -> None:
+        """用一行居中的提示盖住整个标签页区（没有任务时）。
+
+        提示不进页面布局，只在 ``RunTabs`` 的区域内浮动，因此不会在页面上
+        留下一块固定高度的空白。
+        """
+
+        parent = self.parentWidget()
+        if parent is not None and label.parentWidget() is not parent:
+            label.setParent(parent)
+        self._empty_overlay = label
+        label.setVisible(not self.keys())
+        self._place_empty_overlay()
+
+    def _place_empty_overlay(self) -> None:
+        label = getattr(self, "_empty_overlay", None)
+        if label is None or self.parentWidget() is None:
+            return
+        label.setGeometry(self.geometry())
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 (Qt API name)
+        super().resizeEvent(event)
+        self._place_empty_overlay()
+
+    def moveEvent(self, event) -> None:  # noqa: N802 (Qt API name)
+        super().moveEvent(event)
+        self._place_empty_overlay()
+
+    def update_empty_overlay(self) -> None:
+        """任务有无变化后同步提示的显隐与位置。"""
+
+        label = getattr(self, "_empty_overlay", None)
+        if label is None:
+            return
+        has_tabs = bool(self.keys())
+        label.setVisible(not has_tabs)
+        self.tabBar().setVisible(has_tabs)
+        if has_tabs:
+            label.raise_()
+        else:
+            self._place_empty_overlay()
 
 
 class FilterMenuButton(QToolButton):
@@ -2825,7 +2869,8 @@ class HelpDialog(QDialog):
             "指针在列表上时只滚列表本身（不会带着页面一起动），列表只上下滑动。",
             "15. 列表里的文件名一律完整显示：名称列按最长内容自动加宽、不显示省略号，"
             "放不下时用底部的横向滚动条；任务标签页的标题也完整显示，"
-            "挤不下时用标签栏两侧的左右滚动按钮。",
+            "挤不下时用标签栏两侧的左右滚动按钮。标签页右侧的“叉”是唯一的关闭按钮，"
+            "没有任务时标签栏会整个收起，只显示一行提示。",
             "16. 快捷键：Ctrl+F 关键词，Ctrl+L 目录，F5 搜索，Esc 停止当前任务，"
             "Ctrl+W 窗口大小与位置。",
         ):
@@ -5239,6 +5284,8 @@ class MainWindow(QMainWindow):
         layout.addLayout(header)
 
         # 每个复制任务一个标签页；定时复制任务同样在运行时出现，并带“定时任务”标识。
+        # 没有任务时不放任何“占位标签页”：空状态只用下面这段提示文字表示，
+        # 否则标签栏上会多出一个空白的、可点击的标签。
         self.copy_results_tabs = RunTabs(
             close_tip="关闭这个标签页会停止对应的复制任务",
             on_close=self._on_copy_tab_closed,
@@ -5254,13 +5301,11 @@ class MainWindow(QMainWindow):
             Qt.AlignmentFlag.AlignCenter
         )
         self.copy_results_placeholder_label.setWordWrap(True)
-        self.copy_results_tabs.addTab(
-            self.copy_results_placeholder_label, ""
-        )
-        self.copy_results_tabs.tabBar().setTabData(0, "")
-        # 没有任务时隐藏标签栏，页面上不再出现“暂无任务”。
+        # 没有任务时隐藏标签栏，显示提示文字；有任务后反过来。
         self.copy_results_tabs.tabBar().setVisible(False)
         layout.addWidget(self.copy_results_tabs, 1)
+        # 提示文字盖在标签页区上（不进布局，避免留出空白）。
+        self.copy_results_tabs.set_empty_overlay(self.copy_results_placeholder_label)
 
         # 每个任务标签页内已有“打开目标文件夹”，这里不再重复放一个。
         self.copy_result_open_button = QPushButton("打开目标文件夹")
@@ -6548,6 +6593,8 @@ class MainWindow(QMainWindow):
         # 每个搜索任务一个标签页：手动搜索和定时任务可以同时运行、各看各的结果；
         # 关闭标签页即停止该任务。顶部不再重复写“搜索结果”四个字（标签页上
         # 已经有任务名），只保留筛选按钮 + 统计行。
+        # 没有任务时不放任何“占位标签页”：空状态只用下面那段提示文字表示，
+        # 否则标签栏上会多出一个空白的、可点击的标签。
         self.results_tabs = RunTabs(
             close_tip="关闭这个标签页会停止对应的搜索任务",
             on_close=self._on_result_tab_closed,
@@ -6559,9 +6606,6 @@ class MainWindow(QMainWindow):
         self.results_tabs.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
         )
-        placeholder = QWidget()
-        placeholder_layout = QVBoxLayout(placeholder)
-        placeholder_layout.setContentsMargins(0, 0, 0, 0)
         self.results_placeholder_label = QLabel(
             "开始搜索后，每个任务会在这里单独占一个标签页；\n"
             "可以同时运行多个搜索，定时任务触发的任务会带“定时任务”标识。\n"
@@ -6570,14 +6614,9 @@ class MainWindow(QMainWindow):
         self.results_placeholder_label.setObjectName("HintLabel")
         self.results_placeholder_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.results_placeholder_label.setWordWrap(True)
-        self.results_placeholder_stack = QStackedWidget()
-        self.results_placeholder_stack.addWidget(self.results_placeholder_label)
-        # 占位页压到一段文字的高度即可；有任务时真正的运行页会撑开。
-        self.results_placeholder_stack.setMinimumHeight(60)
-        placeholder_layout.addWidget(self.results_placeholder_stack, 1)
-        self.results_tabs.addTab(placeholder, "")
-        self.results_tabs.tabBar().setTabData(0, "")
-        # 占位标签页对用户不可见：没有任务时整块标签区直接隐藏。
+        # 旧代码通过 results_placeholder_stack 控制占位是否显示，保留该属性。
+        self.results_placeholder_stack = self.results_placeholder_label
+        # 提示不进页面布局，只浮动盖在标签页区上；没有任务时标签栏隐藏。
         self.results_tabs.tabBar().setVisible(False)
 
         # 筛选：所有筛选条件收进按钮弹层，结果列表占满剩余高度。
@@ -6615,6 +6654,8 @@ class MainWindow(QMainWindow):
 
         # 标签页区按内容高度占位（列表本身至少 400px），页面负责整体滚动。
         layout.addWidget(self.results_tabs)
+        # 提示文字盖在标签页区上（不进布局，避免留出空白）。
+        self.results_tabs.set_empty_overlay(self.results_placeholder_label)
         self.results_model = ResultsTableModel(self)
         self.results_table = ResultsView()
         self.results_table.setModel(self.results_model)
@@ -8322,38 +8363,29 @@ class MainWindow(QMainWindow):
         tabs.clear_button.setEnabled(finished)
 
     def _set_results_placeholder_visible(self, visible: bool) -> None:
-        # 占位标签页始终是第 0 个，只在没有任何搜索任务时显示。
         self._sync_results_placeholder()
-        if not self._runs_of("search") and self.results_tabs.currentIndex() != 0:
-            self.results_tabs.setCurrentIndex(0)
 
     def _sync_results_placeholder(self) -> None:
-        """有任务时显示标签栏；没有任务时只留提示文字，不显示“暂无任务”标签。"""
+        """有任务时显示标签栏；没有任务时标签栏收起，只留浮动提示文字。
+
+        标签栏里不放“占位标签页”，提示也不进页面布局：空状态只是一行
+        居中文字，不会在页面上留下空白区域。
+        """
 
         tabs = getattr(self, "results_tabs", None)
         if tabs is None:
             return
-        has_runs = bool(self._runs_of("search"))
-        tabs.tabBar().setVisible(has_runs)
-        stack = getattr(self, "results_placeholder_stack", None)
-        if stack is not None:
-            stack.setVisible(not has_runs)
+        tabs.update_empty_overlay()
         tabs.apply_tab_close_buttons()
 
     def _set_copy_placeholder_visible(self, visible: bool) -> None:
         self._sync_copy_placeholder()
-        if not self._runs_of("copy") and self.copy_results_tabs.currentIndex() != 0:
-            self.copy_results_tabs.setCurrentIndex(0)
 
     def _sync_copy_placeholder(self) -> None:
         tabs = getattr(self, "copy_results_tabs", None)
         if tabs is None:
             return
-        has_runs = bool(self._runs_of("copy"))
-        tabs.tabBar().setVisible(has_runs)
-        label = getattr(self, "copy_results_placeholder_label", None)
-        if label is not None:
-            label.setVisible(not has_runs)
+        tabs.update_empty_overlay()
         tabs.apply_tab_close_buttons()
 
     def _close_run(self, key: str, *, confirm: bool = True) -> None:
@@ -8430,14 +8462,10 @@ class MainWindow(QMainWindow):
             return
         if run.is_search:
             self.results_tabs.remove(key, notify=False)
-            if not self._runs_of("search"):
-                self.results_tabs.setCurrentIndex(0)
             self._sync_results_placeholder()
             self._refresh_active_result_view()
         else:
             self.copy_results_tabs.remove(key, notify=False)
-            if not self._runs_of("copy"):
-                self.copy_results_tabs.setCurrentIndex(0)
             self._sync_copy_placeholder()
             current = self._current_copy_run()
             if current is not None:
@@ -8719,11 +8747,10 @@ class MainWindow(QMainWindow):
         log_table.setVerticalScrollMode(
             QAbstractItemView.ScrollMode.ScrollPerPixel
         )
-        # 矮窗口下让进度区优先显示：日志表可以压到很矮（自己带滚动条），
-        # 不要因为它的最小高度把进度条挤出去。
-        log_table.setMinimumHeight(60)
+        # 矮窗口下让进度区优先显示：日志表自己带滚动条，可以通过页面滚动
+        # 区查看，不需要把最小高度压到 60px（那会让 400px 的列表高度失效）。
         log_table.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
         )
         log_header = log_table.horizontalHeader()
         log_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
