@@ -35,6 +35,6 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    version='packaging\\version_info.txt',
-    icon=['assets\\file_searcher.ico'],
+    version='packaging/version_info.txt',
+    icon=['assets/file_searcher.ico'],
 )

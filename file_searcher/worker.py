@@ -25,7 +25,18 @@ from .core import (
     path_key,
     scan_files,
 )
-from .database import HistoryDatabase
+from .database import HistoryDatabase, ScheduledTaskRecord
+
+
+def display_task_name(task: ScheduledTaskRecord | None) -> str:
+    """Short, stable name stored next to a scheduled snapshot."""
+
+    if task is None:
+        return ""
+    query = " ".join(str(task.query or "").split())
+    if len(query) > 60:
+        query = query[:57] + "..."
+    return query or f"任务 #{task.id}"
 
 
 @dataclass(slots=True)
@@ -41,6 +52,8 @@ class SearchSummary:
     canceled: bool
     save_error: str = ""
     merged: bool = False
+    source: str = "manual"
+    task_id: int | None = None
 
     @property
     def baseline_count(self) -> int:
@@ -70,13 +83,17 @@ class SearchWorker(QThread):
         merge_history: bool = False,
         baseline_search_id: int | None = None,
         merge_search_id: int | None = None,
+        schedule_task: "ScheduledTaskRecord | None" = None,
     ) -> None:
         super().__init__(parent)
         self.options = options
         self.database_path = str(database_path)
-        self.merge_history = bool(merge_history)
+        # 定时任务执行：结果总是写成独立的 source=schedule 快照，
+        # 绝不进入手动搜索的合并逻辑，也不覆盖任何已有记录。
+        self.schedule_task = schedule_task
+        self.merge_history = bool(merge_history) and schedule_task is None
         self.baseline_search_id = baseline_search_id
-        self.merge_search_id = merge_search_id
+        self.merge_search_id = None if schedule_task is not None else merge_search_id
         self._stop_event = threading.Event()
 
     def stop(self) -> None:
@@ -205,6 +222,17 @@ class SearchWorker(QThread):
                     compared_ids=bundle.record_ids,
                     canceled=canceled,
                     merge_into=merge_into,
+                    source="schedule" if self.schedule_task is not None else "manual",
+                    task_id=(
+                        int(self.schedule_task.id)
+                        if self.schedule_task is not None
+                        else None
+                    ),
+                    task_name=(
+                        display_task_name(self.schedule_task)
+                        if self.schedule_task is not None
+                        else ""
+                    ),
                 )
                 merged = merge_into is not None and record_id == merge_into
             except Exception as exc:  # keep found results visible even if saving fails
@@ -223,6 +251,12 @@ class SearchWorker(QThread):
                 canceled=canceled,
                 save_error=save_error,
                 merged=merged,
+                source="schedule" if self.schedule_task is not None else "manual",
+                task_id=(
+                    int(self.schedule_task.id)
+                    if self.schedule_task is not None
+                    else None
+                ),
             )
             if canceled:
                 self.search_canceled.emit(summary)

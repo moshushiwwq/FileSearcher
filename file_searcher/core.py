@@ -62,7 +62,14 @@ STATUS_SORT_ORDER: dict[RowStatus, int] = {
 
 @dataclass(frozen=True, slots=True)
 class SearchOptions:
-    """Immutable description of one search."""
+    """Immutable description of one search.
+
+    ``term`` may contain several keywords.  For the "contains" and "wildcard"
+    modes keywords are separated by ``|`` or a line break; for the "regex"
+    mode each line is one regular expression (``|`` keeps its normal regex
+    meaning inside a line).  The constructor stores the canonical text so the
+    same multi-keyword search always maps to the same history record.
+    """
 
     root: str
     term: str
@@ -73,10 +80,95 @@ class SearchOptions:
     folders_only: bool = False
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "term", normalize_query(self.term, self.match_mode))
         # "Only folders" implies that folder names take part in matching.  The
         # normaliser keeps callers from having to remember that pairing.
         if self.folders_only and not self.include_folders:
             object.__setattr__(self, "include_folders", True)
+
+
+_MULTI_KEYWORD_SPLIT = re.compile(r"[|\r\n]+")
+_REGEX_LINE_SPLIT = re.compile(r"[\r\n]+")
+
+
+def split_search_terms(term: str, match_mode: str = "contains") -> tuple[str, ...]:
+    """Split a query into its individual keywords.
+
+    In regular-expression mode only line breaks separate keywords, because
+    ``|`` is a meaningful regex operator.  In the other modes ``|`` is used as
+    the separator as well; Windows file names cannot contain that character.
+    Empty fragments are ignored, so trailing separators are harmless.
+    """
+
+    text = (term or "").strip()
+    if not text:
+        return ()
+    pattern = _REGEX_LINE_SPLIT if match_mode == "regex" else _MULTI_KEYWORD_SPLIT
+    return tuple(part.strip() for part in pattern.split(text) if part.strip())
+
+
+def normalize_query(term: str, match_mode: str = "contains") -> str:
+    """Return the canonical stored form of a (possibly multi-keyword) query."""
+
+    parts = split_search_terms(term, match_mode)
+    if not parts:
+        return ""
+    if match_mode == "regex":
+        return "\n".join(parts)
+    return " | ".join(parts)
+
+
+def display_query(term: str) -> str:
+    """Return a single-line query representation for labels and tables."""
+
+    text = (term or "").strip()
+    if not text:
+        return ""
+    return " | ".join(part.strip() for part in text.splitlines() if part.strip())
+
+
+def format_minutes(minutes: int) -> str:
+    """Format minutes after midnight as ``HH:MM``."""
+
+    value = int(minutes) % (24 * 60)
+    return f"{value // 60:02d}:{value % 60:02d}"
+
+
+def parse_minutes(value: str) -> int:
+    """Parse ``HH:MM`` into minutes after midnight, clamped to one day."""
+
+    hours_text, _, minutes_text = (value or "").strip().partition(":")
+    try:
+        hours = int(hours_text)
+        minutes = int(minutes_text or 0)
+    except ValueError:
+        return 0
+    return max(0, min(24 * 60 - 1, hours * 60 + minutes))
+
+
+def minute_in_quiet_period(start_minute: int, end_minute: int, moment: int) -> bool:
+    """Return True when a minute falls into one (possibly overnight) period.
+
+    A period whose start and end are equal covers the whole day.  The end
+    minute is exclusive, which matches how users read "22:00 - 08:00".
+    """
+
+    start = int(start_minute) % (24 * 60)
+    end = int(end_minute) % (24 * 60)
+    current = int(moment) % (24 * 60)
+    if start == end:
+        return True
+    if start < end:
+        return start <= current < end
+    return current >= start or current < end
+
+
+def quiet_time(periods, moment: int) -> bool:
+    """Return True when any period covers ``moment`` (minutes after midnight)."""
+
+    return any(
+        minute_in_quiet_period(start, end, moment) for start, end in periods
+    )
 
 
 @dataclass(slots=True)
@@ -271,13 +363,13 @@ def count_statuses(rows: Sequence[ResultRow]) -> dict[str, int]:
 
 
 class QueryMatcher:
-    """Compiled, fast filename matcher for the three supported modes."""
+    """Compiled, fast matcher supporting several keywords per search."""
 
-    __slots__ = ("mode", "case_sensitive", "_term", "_pattern", "_regex")
+    __slots__ = ("mode", "case_sensitive", "terms", "_contains", "_patterns", "_regexes")
 
     def __init__(self, options: SearchOptions) -> None:
-        term = options.term.strip()
-        if not term:
+        terms = split_search_terms(options.term, options.match_mode)
+        if not terms:
             raise SearchError("请输入文件名或文件夹名关键字。")
         mode = options.match_mode
         if mode not in MATCH_MODES:
@@ -285,29 +377,42 @@ class QueryMatcher:
 
         self.mode = mode
         self.case_sensitive = options.case_sensitive
-        self._term = term if options.case_sensitive else term.casefold()
-        self._pattern = ""
-        self._regex: re.Pattern[str] | None = None
+        self.terms = terms
+        self._contains: tuple[str, ...] = ()
+        self._patterns: tuple[str, ...] = ()
+        self._regexes: tuple[re.Pattern[str], ...] = ()
 
-        if mode == "wildcard":
-            self._pattern = term if options.case_sensitive else term.casefold()
-        elif mode == "regex":
-            try:
-                flags = 0 if options.case_sensitive else re.IGNORECASE
-                self._regex = re.compile(term, flags)
-            except re.error as exc:
-                raise SearchError(f"正则表达式无效：{exc}") from exc
+        if mode == "contains":
+            self._contains = tuple(
+                term if options.case_sensitive else term.casefold()
+                for term in terms
+            )
+        elif mode == "wildcard":
+            self._patterns = tuple(
+                term if options.case_sensitive else term.casefold()
+                for term in terms
+            )
+        else:
+            flags = 0 if options.case_sensitive else re.IGNORECASE
+            compiled: list[re.Pattern[str]] = []
+            for term in terms:
+                try:
+                    compiled.append(re.compile(term, flags))
+                except re.error as exc:
+                    raise SearchError(f"正则表达式无效：{exc}") from exc
+            self._regexes = tuple(compiled)
 
     def matches(self, name: str) -> bool:
         if self.mode == "contains":
             candidate = name if self.case_sensitive else name.casefold()
-            return self._term in candidate
+            return any(term in candidate for term in self._contains)
         if self.mode == "wildcard":
             candidate = name if self.case_sensitive else name.casefold()
-            return fnmatch.fnmatchcase(candidate, self._pattern)
-        if self._regex is None:
-            return False
-        return self._regex.search(name) is not None
+            return any(
+                fnmatch.fnmatchcase(candidate, pattern)
+                for pattern in self._patterns
+            )
+        return any(pattern.search(name) is not None for pattern in self._regexes)
 
 
 def _has_hidden_or_system_attribute(stat_result: os.stat_result) -> bool:

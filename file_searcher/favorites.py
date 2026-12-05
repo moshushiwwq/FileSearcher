@@ -109,11 +109,24 @@ class FavoritesManager:
         return folders
 
     def ensure_default_folder(self) -> FavoriteFolderRecord:
-        folders = self.list_folders()
+        self.ensure_root()
+        folders = self.database.list_favorite_folders()
         if folders:
-            return folders[0]
-        self.create_folder("默认收藏")
-        return self.list_folders()[0]
+            # 只为已有记录补齐目录，不会用“默认收藏”去抢占空目录。
+            return self.list_folders()[0]
+        name = sanitize_folder_name("默认收藏")
+        directory = self.root / name
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise FavoritesError(
+                f"无法创建收藏夹目录：\n{directory}\n\n{exc}"
+            ) from exc
+        folder_id = self.database.create_favorite_folder(name)
+        folder = self.database.get_favorite_folder(folder_id)
+        if folder is None:  # pragma: no cover - defensive
+            raise FavoritesError("收藏夹创建后无法读取。")
+        return folder
 
     def create_folder(self, raw_name: str) -> FavoriteFolderRecord:
         name = sanitize_folder_name(raw_name)

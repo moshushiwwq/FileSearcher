@@ -113,6 +113,16 @@ QLabel#CountBadge {
     font-size: 11px;
 }
 
+QLabel#RunTag {
+    color: #B45309;
+    background: #FFFBEB;
+    border: 1px solid #FDE68A;
+    border-radius: 9px;
+    padding: 1px 8px;
+    font-size: 11px;
+    font-weight: 600;
+}
+
 QLabel#ComparisonLabel {
     color: #6B7A90;
     font-size: 12px;
@@ -186,13 +196,15 @@ QWidget#TabPage {
     background: transparent;
 }
 
-QTabWidget#MainTabs::pane {
+QTabWidget#MainTabs::pane,
+QTabWidget#ScheduleTabs::pane {
     background: transparent;
     border: none;
     padding-top: 2px;
 }
 
-QTabWidget#MainTabs QTabBar::tab {
+QTabWidget#MainTabs QTabBar::tab,
+QTabWidget#ScheduleTabs QTabBar::tab {
     background: transparent;
     color: #64748B;
     border: none;
@@ -202,17 +214,99 @@ QTabWidget#MainTabs QTabBar::tab {
     font-size: 13px;
 }
 
-QTabWidget#MainTabs QTabBar::tab:hover {
+QTabWidget#MainTabs QTabBar::tab:hover,
+QTabWidget#ScheduleTabs QTabBar::tab:hover {
     color: #1D4ED8;
     background: #EDF3FF;
     border-top-left-radius: 8px;
     border-top-right-radius: 8px;
 }
 
-QTabWidget#MainTabs QTabBar::tab:selected {
+QTabWidget#MainTabs QTabBar::tab:selected,
+QTabWidget#ScheduleTabs QTabBar::tab:selected {
     color: #1D4ED8;
     font-weight: 700;
     border-bottom: 2px solid #2563EB;
+}
+
+QTabWidget#ScheduleTabs QTabBar::tab {
+    padding: 6px 16px;
+    font-size: 12px;
+}
+
+/* 搜索结果 / 复制结果里的任务标签页：每个任务一个，可关闭。 */
+QTabWidget#RunTabs::pane {
+    background: transparent;
+    border: none;
+    border-top: 1px solid #E3E9F2;
+    padding-top: 6px;
+}
+
+QTabWidget#RunTabs QTabBar::tab {
+    background: #FFFFFF;
+    color: #4B5A70;
+    border: 1px solid #E3E9F2;
+    border-bottom: none;
+    border-top-left-radius: 9px;
+    border-top-right-radius: 9px;
+    padding: 6px 10px 6px 14px;
+    margin-right: 4px;
+    margin-top: 3px;
+    font-size: 12px;
+}
+
+QTabWidget#RunTabs QTabBar::tab:hover {
+    color: #1D4ED8;
+    border-color: #C7DAFB;
+}
+
+QTabWidget#RunTabs QTabBar::tab:selected {
+    background: #EAF1FF;
+    color: #1D4ED8;
+    border-color: #BFDBFE;
+    font-weight: 600;
+}
+
+QTabWidget#RunTabs QTabBar {
+    background: transparent;
+}
+
+/* 关闭按钮：QToolButton 带标准“叉”图标；qss 的 close-button 规则只留背景。 */
+QTabBar::close-button {
+    background: transparent;
+    border-radius: 6px;
+}
+
+QToolButton#TabCloseButton {
+    background: transparent;
+    border: none;
+    border-radius: 6px;
+    padding: 1px;
+    margin-left: 6px;
+}
+
+QToolButton#TabCloseButton:hover {
+    background: #DCE7FD;
+}
+
+QPushButton#TabToolButton {
+    min-height: 22px;
+    padding: 0 8px;
+    background: #FFFFFF;
+    border: 1px solid #E3E9F2;
+    border-radius: 7px;
+    color: #64748B;
+    font-size: 11px;
+}
+
+QPushButton#TabToolButton:hover {
+    border-color: #C7DAFB;
+    color: #1D4ED8;
+}
+
+QPushButton#TabToolButton:disabled {
+    color: #B4BECD;
+    border-color: #EDF1F7;
 }
 
 QLineEdit, QComboBox, QSpinBox {
@@ -243,6 +337,43 @@ QLineEdit#FilterEdit, QComboBox#FilterCombo {
     font-size: 12px;
 }
 
+QComboBox#FilterCombo {
+    padding-right: 6px;
+}
+
+QComboBox#FilterComboLarge, QComboBox#FilterComboSmall {
+    min-height: 30px;
+    border-radius: 8px;
+    font-size: 12px;
+    padding-right: 6px;
+}
+
+QComboBox#FilterComboLarge {
+    min-width: 132px;
+}
+
+QComboBox#FilterComboSmall {
+    min-width: 62px;
+    max-width: 84px;
+}
+
+QSpinBox#FilterSpin {
+    min-height: 30px;
+    border-radius: 8px;
+    font-size: 12px;
+    min-width: 76px;
+    max-width: 112px;
+    padding-right: 6px;
+}
+
+QDateTimeEdit#FilterDate {
+    min-height: 30px;
+    border-radius: 8px;
+    font-size: 12px;
+    min-width: 136px;
+    padding-right: 6px;
+}
+
 QComboBox::drop-down {
     border: none;
     width: 24px;
@@ -256,6 +387,37 @@ QComboBox QAbstractItemView {
     selection-color: #1D4ED8;
     outline: none;
     padding: 4px;
+}
+
+QDateTimeEdit, QTimeEdit {
+    background: #FFFFFF;
+    border: 1px solid #DCE3ED;
+    border-radius: 8px;
+    min-height: 34px;
+    padding: 0 8px;
+}
+
+QDateTimeEdit:hover, QTimeEdit:hover {
+    border-color: #C3CFDF;
+}
+
+QDateTimeEdit:focus, QTimeEdit:focus {
+    border-color: #2563EB;
+}
+
+QSpinBox::up-button, QSpinBox::down-button,
+QDateTimeEdit::up-button, QDateTimeEdit::down-button,
+QTimeEdit::up-button, QTimeEdit::down-button {
+    width: 16px;
+    border: none;
+    background: transparent;
+}
+
+QSpinBox::up-button:hover, QSpinBox::down-button:hover,
+QDateTimeEdit::up-button:hover, QDateTimeEdit::down-button:hover,
+QTimeEdit::up-button:hover, QTimeEdit::down-button:hover {
+    background: #EFF3F9;
+    border-radius: 4px;
 }
 
 QCheckBox {
@@ -370,6 +532,102 @@ QToolButton#MoreButton:hover {
     border-color: #E2E8F0;
 }
 
+QPushButton#SegmentedButton {
+    min-height: 30px;
+    padding: 0 14px;
+    margin-right: 2px;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    color: #64748B;
+    font-size: 12px;
+}
+
+QPushButton#SegmentedButton:hover {
+    background: #EFF3F9;
+    border-color: #E2E8F0;
+    color: #334155;
+}
+
+QPushButton#SegmentedButton:checked {
+    background: #EAF1FF;
+    border-color: #BFDBFE;
+    color: #1D4ED8;
+    font-weight: 600;
+}
+
+QToolButton#CategoryToggle {
+    min-height: 30px;
+    padding: 0 10px;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    color: #64748B;
+    font-size: 12px;
+}
+
+QToolButton#CategoryToggle:hover {
+    background: #EFF3F9;
+    border-color: #E2E8F0;
+    color: #334155;
+}
+
+QToolButton#CategoryToggle:checked {
+    background: #EAF1FF;
+    border-color: #BFDBFE;
+    color: #1D4ED8;
+}
+
+QToolButton#CardToggle {
+    border: none;
+    background: transparent;
+    color: #64748B;
+    font-size: 12px;
+    padding: 2px 6px;
+}
+
+/* 筛选按钮：整套筛选控件收进弹层，页面上只占一个按钮。 */
+QToolButton#FilterMenuButton {
+    min-height: 30px;
+    padding: 0 12px;
+    background: #FFFFFF;
+    border: 1px solid #E3E9F2;
+    border-radius: 8px;
+    color: #475569;
+    font-size: 12px;
+}
+
+QToolButton#FilterMenuButton:hover {
+    border-color: #C7DAFB;
+    color: #1D4ED8;
+}
+
+QToolButton#FilterMenuButton[active="true"] {
+    background: #EAF1FF;
+    border-color: #BFDBFE;
+    color: #1D4ED8;
+    font-weight: 600;
+}
+
+QWidget#FilterPopup {
+    background: #FFFFFF;
+    border: 1px solid #DCE3ED;
+    border-radius: 10px;
+}
+
+QToolButton#CardToggle:hover {
+    color: #1D4ED8;
+}
+
+QToolButton#CardToggle:checked {
+    color: #1D4ED8;
+}
+
+QFrame#CardHeader {
+    background: transparent;
+    border: none;
+}
+
 QListWidget#HistoryList {
     background: transparent;
     border: none;
@@ -395,6 +653,37 @@ QListWidget#HistoryList::item:selected {
     background: #EFF6FF;
     border-color: #BFDBFE;
     color: #1E3A8A;
+}
+
+QTreeWidget#HistoryTree {
+    background: transparent;
+    border: none;
+    outline: none;
+    padding: 0;
+}
+
+QTreeWidget#HistoryTree::item {
+    background: #FFFFFF;
+    border: 1px solid #E7EDF5;
+    border-radius: 10px;
+    padding: 7px 10px;
+    margin-bottom: 6px;
+    color: #334155;
+}
+
+QTreeWidget#HistoryTree::item:hover {
+    background: #F7FAFF;
+    border-color: #D9E6FB;
+}
+
+QTreeWidget#HistoryTree::item:selected {
+    background: #EFF6FF;
+    border-color: #BFDBFE;
+    color: #1E3A8A;
+}
+
+QTreeWidget#HistoryTree::branch {
+    background: transparent;
 }
 
 QListWidget#HelpNav {
@@ -554,9 +843,31 @@ QProgressBar {
     min-height: 4px;
 }
 
+/* 复制任务的进度条要看得清：覆盖上面的“细线”默认样式（min/max-height
+   必须显式写回，否则会被 4px 的默认值压扁）。 */
+QProgressBar#CopyProgress {
+    border: 1px solid #DDE7FB;
+    background: #EEF3FF;
+    min-height: 20px;
+    max-height: 20px;
+}
+
+QProgressBar#CopyFileProgress {
+    border: 1px solid #E3EAF6;
+    background: #F2F6FF;
+    min-height: 16px;
+    max-height: 16px;
+}
+
 QProgressBar::chunk {
     background: #2563EB;
     border-radius: 2px;
+}
+
+/* 列表 / 表格：至少 400px 高；名称列完整显示（不省略、必要时换行）。 */
+QTableView, QTableWidget, QTreeWidget, QListWidget {
+    min-height: 400px;
+    show-decoration-selected: 0;
 }
 
 QSplitter::handle {
@@ -611,5 +922,62 @@ QToolTip {
 
 QMessageBox, QDialog {
     background: #FFFFFF;
+}
+
+/* ---- File copy / organizer (palette imported from the copy tool) ---- */
+
+QFrame#CopyCard, QFrame#CopyProgressCard {
+    background: #FFFFFF;
+    border: 1px solid #E5EAF2;
+    border-radius: 12px;
+}
+
+QFrame#CopyProgressCard {
+    background: #F8FAFF;
+    border-color: #DDE7FB;
+}
+
+QLabel#CopyPhaseLabel {
+    color: #3B5BDB;
+    font-size: 13px;
+    font-weight: 700;
+}
+
+QPushButton#CopyPrimary {
+    background: #5C7CFA;
+    border: 1px solid #5C7CFA;
+    color: #FFFFFF;
+    font-weight: 600;
+    padding: 0 20px;
+}
+
+QPushButton#CopyPrimary:hover {
+    background: #748FFC;
+    border-color: #748FFC;
+}
+
+QPushButton#CopyPrimary:pressed {
+    background: #4C6EF5;
+    border-color: #4C6EF5;
+}
+
+QPushButton#CopyPrimary:disabled {
+    background: #C5D3FE;
+    border-color: #C5D3FE;
+    color: #F4F7FF;
+}
+
+/* 复制页固定在顶部的进度区：不随日志表滚动。 */
+QWidget#PageFixedHeader {
+    background: transparent;
+}
+
+QTableWidget#CopyLogTable, QTableWidget#CopyHistoryTable,
+QTableWidget#CopyTaskTable {
+    border: none;
+    background: #FFFFFF;
+    alternate-background-color: #F8FAFF;
+    selection-background-color: #EDF3FF;
+    selection-color: #1E3A8A;
 }
 """

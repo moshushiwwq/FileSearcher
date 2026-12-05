@@ -25,7 +25,7 @@ from file_searcher.database import (
     data_directory_candidates,
     default_data_directory,
 )
-from file_searcher.main_window import MainWindow, ScrollPage
+from file_searcher.main_window import MainWindow, PlainPage, ScrollPage
 
 
 def row_for(path: Path, status: RowStatus = RowStatus.FIRST) -> ResultRow:
@@ -117,16 +117,18 @@ class HistoryGroupingTests(unittest.TestCase):
         self.assertEqual(len(self.window._history_groups), 1)
         group = self.window._history_groups[0]
         self.assertEqual(group.count, 3)
-        # Collapsed by default: one folder-like row.
-        self.assertEqual(self.window.history_list.count(), 1)
-
-        self.window._on_history_double_clicked(self.window.history_list.item(0))
+        tree = self.window.history_tree
+        self.assertEqual(tree.topLevelItemCount(), 1)
+        top = tree.topLevelItem(0)
+        # 分组下挂每次运行；默认折叠，可单独展开。
+        self.assertEqual(top.childCount(), 3)
+        self.assertFalse(top.isExpanded())
+        tree.expandItem(top)
         self.app.processEvents()
-        self.assertEqual(self.window.history_list.count(), 4)  # group + 3 runs
+        self.assertTrue(top.isExpanded())
 
-        self.window._on_history_double_clicked(self.window.history_list.item(0))
-        self.app.processEvents()
-        self.assertEqual(self.window.history_list.count(), 1)
+        # 右侧表格只显示当前分组下的运行记录
+        self.assertEqual(self.window.history_runs_table.rowCount(), 3)
 
     def test_deleting_group_removes_all_runs(self) -> None:
         for _ in range(3):
@@ -209,24 +211,31 @@ class ScheduledSearchTests(unittest.TestCase):
         QTest.qWait(150)
         self.app.processEvents()
 
-        self.assertEqual(self.window.database.count_searches(), 1)
+        # 定时任务每次执行都写入独立的 source=schedule 快照，不合并手动记录。
+        self.assertEqual(self.window.database.count_searches(), 2)
+        self.assertEqual(self.window.database.count_searches("manual"), 1)
+        self.assertEqual(self.window.database.count_searches("schedule"), 1)
         self.assertIn("发现", self.window.schedule_status_label.text())
         self.assertTrue(self.window.notice_bar.isVisible())
         self.assertEqual(len(self.window._history_groups), 1)
-        self.assertEqual(self.window._history_groups[0].count, 1)
+        self.assertEqual(self.window._history_groups[0].count, 2)
         loaded = self.window.database.get_search(record.id)
         self.assertIsNotNone(loaded)
-        self.assertEqual(loaded[0].result_count, 2)
-        self.assertEqual(loaded[0].new_count, 1)
+        self.assertEqual(loaded[0].result_count, 1)
+        snapshot = self.window.database.list_searches(source="schedule")[0]
+        self.assertEqual(snapshot.result_count, 2)
+        self.assertEqual(snapshot.new_count, 1)
+        self.assertEqual(snapshot.task_id, task.id)
         updated = self.window.database.get_scheduled_task(task.id)
         self.assertIsNotNone(updated)
         self.assertEqual(updated.last_change_count, 1)
-        self.assertEqual(updated.last_record_id, record.id)
-        self.assertEqual(updated.source_search_id, record.id)
+        self.assertEqual(updated.last_record_id, snapshot.id)
+        self.assertEqual(updated.source_search_id, snapshot.id)
 
         runs = self.window.database.list_scheduled_task_runs()
         self.assertEqual(len(runs), 1)
-        self.assertEqual(runs[0].record_id, record.id)
+        self.assertEqual(runs[0].record_id, snapshot.id)
+        self.assertEqual(runs[0].snapshot_id, snapshot.id)
         self.assertEqual(runs[0].change_count, 1)
         self.assertEqual(self.window.schedule_runs_list.rowCount(), 1)
 
@@ -257,7 +266,13 @@ class LayoutAndHelpTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_settings_page_scrolls_and_window_is_resizable(self) -> None:
-        self.assertIsInstance(self.window.settings_tab, ScrollPage)
+        # 搜索页现在是“搜索参数 / 搜索结果”两个子页，参数子页本身可滚动。
+        self.assertIsInstance(self.window.settings_tab, PlainPage)
+        self.assertIsInstance(self.window.search_params_page, ScrollPage)
+        self.assertIs(
+            self.window.search_params_page.layout.itemAt(0).widget(),
+            self.window.search_card,
+        )
         self.assertLessEqual(self.window.minimumWidth(), 900)
         self.assertLessEqual(self.window.minimumHeight(), 600)
         self.assertEqual(

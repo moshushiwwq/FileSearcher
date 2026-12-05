@@ -50,6 +50,13 @@ class ResultsTableModel(QAbstractTableModel):
         self._status_filter = "all"
         self._text_filter = ""
         self._folder_filter = ""
+        self._kind_filter = "all"  # all / files / folders
+        self._suffixes: tuple[str, ...] = ()
+        self._size_mode = "any"  # any / gt / lt / between
+        self._size_min = 0
+        self._size_max = 0
+        self._mtime_from = 0.0  # epoch 秒，0 表示不限
+        self._mtime_to = 0.0
         self._hierarchy = False
         self._search_root = ""
         self._sort_column = -1
@@ -174,22 +181,90 @@ class ResultsTableModel(QAbstractTableModel):
         self.set_rows([])
 
     def set_filters(
-        self, status_filter: str, text_filter: str, folder_filter: str = ""
+        self,
+        status_filter: str,
+        text_filter: str,
+        folder_filter: str = "",
+        *,
+        kind_filter: str = "all",
+        suffixes: tuple[str, ...] | list[str] = (),
+        size_mode: str = "any",
+        size_min: int = 0,
+        size_max: int = 0,
+        mtime_from: float = 0.0,
+        mtime_to: float = 0.0,
     ) -> None:
         text_filter = text_filter.strip().casefold()
         folder_filter = folder_filter.strip().casefold()
+        kind_filter = kind_filter if kind_filter in ("files", "folders") else "all"
+        clean_suffixes = tuple(
+            sorted(
+                {
+                    "." + str(item).strip().lstrip("*.").casefold()
+                    for item in suffixes
+                    if str(item).strip().lstrip("*.")
+                }
+            )
+        )
+        size_mode = size_mode if size_mode in ("gt", "lt", "between") else "any"
+        size_min = max(0, int(size_min))
+        size_max = max(0, int(size_max))
+        if size_mode == "between" and size_max < size_min:
+            size_min, size_max = size_max, size_min
+        mtime_from = max(0.0, float(mtime_from or 0.0))
+        mtime_to = max(0.0, float(mtime_to or 0.0))
         if (
             status_filter == self._status_filter
             and text_filter == self._text_filter
             and folder_filter == self._folder_filter
+            and kind_filter == self._kind_filter
+            and clean_suffixes == self._suffixes
+            and size_mode == self._size_mode
+            and size_min == self._size_min
+            and size_max == self._size_max
+            and mtime_from == self._mtime_from
+            and mtime_to == self._mtime_to
         ):
             return
         self.beginResetModel()
         self._status_filter = status_filter
         self._text_filter = text_filter
         self._folder_filter = folder_filter
+        self._kind_filter = kind_filter
+        self._suffixes = clean_suffixes
+        self._size_mode = size_mode
+        self._size_min = size_min
+        self._size_max = size_max
+        self._mtime_from = mtime_from
+        self._mtime_to = mtime_to
         self._rebuild_visible()
         self.endResetModel()
+
+    def has_extra_filters(self) -> bool:
+        return self._extra_filters_active(
+            kind_filter=self._kind_filter,
+            suffixes=self._suffixes,
+            size_mode=self._size_mode,
+            mtime_from=self._mtime_from,
+            mtime_to=self._mtime_to,
+        )
+
+    @staticmethod
+    def _extra_filters_active(
+        *,
+        kind_filter: str,
+        suffixes: tuple[str, ...],
+        size_mode: str,
+        mtime_from: float,
+        mtime_to: float,
+    ) -> bool:
+        return bool(
+            kind_filter != "all"
+            or suffixes
+            or size_mode != "any"
+            or mtime_from
+            or mtime_to
+        )
 
     def set_search_root(self, root: str) -> None:
         self._search_root = os.path.normpath(root) if root else ""
@@ -232,6 +307,39 @@ class ResultsTableModel(QAbstractTableModel):
             else:
                 folder_haystack = f"{row.directory}\n{row.path}"
             if self._folder_filter not in folder_haystack.casefold():
+                return False
+        if not self._extra_filters_active(
+            kind_filter=self._kind_filter,
+            suffixes=self._suffixes,
+            size_mode=self._size_mode,
+            mtime_from=self._mtime_from,
+            mtime_to=self._mtime_to,
+        ) and not self._text_filter:
+            return True
+        if self._kind_filter == "files" and row.is_dir:
+            return False
+        if self._kind_filter == "folders" and not row.is_dir:
+            return False
+        if self._suffixes:
+            if row.is_dir:
+                return False
+            if os.path.splitext(row.name)[1].casefold() not in self._suffixes:
+                return False
+        if self._size_mode != "any":
+            size = int(row.size)
+            if self._size_mode == "gt" and size <= self._size_min:
+                return False
+            if self._size_mode == "lt" and size >= self._size_min:
+                return False
+            if self._size_mode == "between" and not (
+                self._size_min <= size <= self._size_max
+            ):
+                return False
+        if self._mtime_from:
+            if float(row.mtime) < self._mtime_from:
+                return False
+        if self._mtime_to:
+            if float(row.mtime) > self._mtime_to:
                 return False
         if not self._text_filter:
             return True

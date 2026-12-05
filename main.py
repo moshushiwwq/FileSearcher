@@ -198,7 +198,14 @@ def main() -> int:
 
     if args.smoke_test:
         QTimer.singleShot(900, app.quit)
-    return app.exec()
+    code = app.exec()
+    # 在解释器退出前主动销毁窗口：交给 Python 在退出阶段回收时，Qt 会在
+    # 进程收尾期间析构整个控件树，偶尔触发访问冲突（偶发崩溃退出）。
+    window._really_quit = True
+    window.close()
+    window.deleteLater()
+    app.processEvents()
+    return code
 
 
 if __name__ == "__main__":

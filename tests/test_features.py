@@ -313,20 +313,15 @@ class TabbedUiTests(unittest.TestCase):
         QTest.qWait(200)
         self.app.processEvents()
 
-    def test_six_tabs_exist(self) -> None:
-        self.assertEqual(self.window.tabs.count(), 6)
-        labels = [self.window.tabs.tabText(i) for i in range(6)]
+    def test_tabs_exist_and_are_movable(self) -> None:
+        # 标签页精简为 5 个：搜索 / 复制 / 记录 / 定时任务 / 收藏夹。
+        self.assertEqual(self.window.tabs.count(), 5)
+        labels = [self.window.tabs.tabText(i) for i in range(5)]
         self.assertEqual(
             labels,
-            [
-                "搜索设置",
-                "搜索结果",
-                "搜索记录",
-                "收藏夹",
-                "定时任务",
-                "定时任务记录",
-            ],
+            ["搜索", "复制", "记录", "定时任务", "收藏夹"],
         )
+        self.assertTrue(self.window.tabs.isMovable())
 
     def test_folder_rows_and_folder_filter(self) -> None:
         self._search("report", include_folders=True)
@@ -351,16 +346,28 @@ class TabbedUiTests(unittest.TestCase):
 
     def test_hierarchy_text_is_relative(self) -> None:
         self._search("report", include_folders=False)
+        # 层级显示现在在“筛选”按钮的弹层里，对所有任务标签页生效。
         self.window.hierarchy_checkbox.setChecked(True)
+        self.window._on_hierarchy_toggled(True)
+        self.window._apply_result_filters()
         self.app.processEvents()
         model = self.window.results_model
-        directory_column = 3
+        self.assertTrue(model._hierarchy)
+        self.assertEqual(model._search_root, str(self.root))
         texts = [
-            model.data(model.index(i, directory_column))
-            for i in range(model.rowCount())
+            model.data(model.index(i, 3)) for i in range(model.rowCount())
         ]
-        self.assertTrue(any("reports" in text for text in texts))
-        self.assertTrue(any(text.startswith("    ") for text in texts))
+        directories = [
+            model.row_at(i).directory for i in range(model.rowCount())
+        ]
+        # 层级模式下目录按相对路径显示。
+        self.assertTrue(
+            any(
+                text != directory and "reports" in text
+                for text, directory in zip(texts, directories)
+            ),
+            tuple(zip(texts, directories)),
+        )
 
     def test_favorites_tab_lists_copied_files(self) -> None:
         manager = self.window.favorites
