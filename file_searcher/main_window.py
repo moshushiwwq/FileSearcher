@@ -79,6 +79,7 @@ from PyQt6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QScrollBar,
     QScroller,
     QScrollerProperties,
     QSizePolicy,
@@ -896,10 +897,12 @@ class MouseWheelScrollFilter(QObject):
     def __init__(self, area: QScrollArea) -> None:
         super().__init__(area)
         self._area = area
+        # 触摸拖动只在视口上处理：视口是“没有内层滚动控件时的兜底目标”。
+        self._touch_pos: QPoint | None = None
 
     @classmethod
     def register(cls, area: QScrollArea) -> "MouseWheelScrollFilter | None":
-        """为页面滚动区装上滚轮转发（每个滚动区只装一次）。"""
+        """为页面滚动区装上滚轮 / 触摸转发（每个滚动区只装一次）。"""
 
         existing = getattr(area, "_wheel_filter", None)
         if existing is not None:
@@ -911,6 +914,13 @@ class MouseWheelScrollFilter(QObject):
         filter_object = cls(area)
         area._wheel_filter = filter_object
         area.installEventFilter(filter_object)
+        # 触摸事件默认只送给声明了 WA_AcceptTouchEvents 的祖先。挂在视口上
+        # 就能接住“落在卡片/标签/按钮上”的单指拖动，同时不会与内层列表的
+        # QScroller 抢事件（内层列表接受触摸后事件不会继续传到视口）。
+        viewport = area.viewport()
+        if viewport is not None:
+            viewport.setAttribute(Qt.WidgetAttribute.WA_AcceptTouchEvents, True)
+            viewport.installEventFilter(filter_object)
         # 监听页面里的所有子控件：内容控件收到滚轮时也转给页面。
         # （子控件可以是后加进来的，Qt 会一直把它们的事件送到这个过滤器。）
         for child in area.findChildren(QWidget):
@@ -990,16 +1000,130 @@ class MouseWheelScrollFilter(QObject):
 
         current: QWidget | None = widget
         while current is not None and current is not area:
+            if isinstance(current, (QHeaderView, QScrollBar)):
+                current = current.parentWidget()
+                continue
             if isinstance(current, QAbstractItemView):
                 return current
             current = current.parentWidget()
         return None
 
-    def eventFilter(self, obj, event):  # noqa: N802 (Qt API name)
-        if event.type() != QEvent.Type.Wheel:
+    @staticmethod
+    def _is_tab_bar_target(widget: QWidget) -> bool:
+        """落点是否属于标签栏（QTabBar 及其关闭按钮）。
+
+        标签栏必须保持静止：既不能滚动它自己，也不能借它把外层页面带着滚。
+        向上遍历时遇到列表 / 滚动区 / 标签页控件即停，避免把标签页里的普通
+        内容误判成标签栏。
+        """
+
+        current: QWidget | None = widget
+        while current is not None:
+            if isinstance(current, QTabBar):
+                return True
+            if isinstance(current, (QAbstractItemView, QScrollArea, QTabWidget)):
+                return False
+            current = current.parentWidget()
+        return False
+
+    def _touch_scroll_bar(self, pos: QPoint) -> QScrollBar | None:
+        """按手指落点挑滚动条；标签栏保持静止，列表优先，页面兜底。"""
+
+        area = self._area
+        if sip.isdeleted(area):
+            return None
+        current: QWidget | None = QApplication.widgetAt(pos)
+        # 上一轮把过滤器装到了标签栏上。落点在标签栏时，原逻辑会一路向上
+        # 走到外层页面的滚动条，手指在列表上的滑动就会把标签栏连同整页一起
+        # 带动。标签栏区域一律不返回滚动条，让它保持静止。
+        # 注意：widgetAt 在手指滑出窗口时返回 None，这时必须保留原来的兜底
+        # 行为（滚本页），否则“页面空白可滚”会被误伤。
+        if current is not None and self._is_tab_bar_target(current):
+            return None
+        while current is not None and current is not area:
+            # QHeaderView 继承 QAbstractItemView，但它自己的滚动条永远是空
+            # 范围；点在表头上应该滚整张表，不能停在这个假滚动条上。
+            if isinstance(current, (QHeaderView, QScrollBar)):
+                current = current.parentWidget()
+                continue
+            if isinstance(current, QAbstractItemView):
+                return current.verticalScrollBar()
+            if isinstance(current, QScrollArea) and current is not area:
+                return current.verticalScrollBar()
+            current = current.parentWidget()
+        return area.verticalScrollBar()
+
+    def _handle_touch(self, obj: QWidget, event) -> bool:
+        """单指拖动：只驱动一条滚动条，不把内层列表的滑动带给外层页面。"""
+
+        if sip.isdeleted(self._area):
             return False
+        event_type = event.type()
+        if event_type == QEvent.Type.TouchBegin:
+            points = event.points()
+            if len(points) != 1:
+                # 多指（缩放等）不处理，交给平台默认行为。
+                event.ignore()
+                return False
+            # 用全局坐标：QEventPoint.position() 是相对事件接收者的局部坐标，
+            # 过滤器可能挂在不同层级的控件上，全局坐标才有一致的含义。
+            global_pos = points[0].globalPosition()
+            self._touch_pos = QPoint(int(global_pos.x()), int(global_pos.y()))
+            event.accept()
+            return True
+        if event_type == QEvent.Type.TouchUpdate:
+            if self._touch_pos is None:
+                return False
+            points = event.points()
+            if len(points) != 1:
+                # 单指转多指的中间态：显式忽略，与多指 TouchBegin 语义一致，
+                # 放行给平台处理多指手势。
+                event.ignore()
+                return True
+            global_pos = points[0].globalPosition()
+            current = QPoint(int(global_pos.x()), int(global_pos.y()))
+            # 手指上移（y 变小）对应内容向下滚，所以滚动条取相反数。
+            delta = current.y() - self._touch_pos.y()
+            self._touch_pos = current
+            bar = self._touch_scroll_bar(current)
+            if bar is None:
+                # 落点在标签栏等应保持静止的区域：消耗事件但不滚动任何东西。
+                event.accept()
+                return True
+            if bar.minimum() != bar.maximum():
+                value = max(bar.minimum(), min(bar.maximum(), bar.value() - delta))
+                if value != bar.value():
+                    bar.setValue(value)
+            event.accept()
+            return True
+        if event_type in (QEvent.Type.TouchEnd, QEvent.Type.TouchCancel):
+            self._touch_pos = None
+            event.accept()
+            return True
+        return False
+
+    def eventFilter(self, obj, event):  # noqa: N802 (Qt API name)
         if not isinstance(obj, QWidget):
             return False
+        event_type = event.type()
+        if event_type in (
+            QEvent.Type.TouchBegin,
+            QEvent.Type.TouchUpdate,
+            QEvent.Type.TouchEnd,
+            QEvent.Type.TouchCancel,
+        ):
+            try:
+                return self._handle_touch(obj, event)
+            except RuntimeError:
+                self._touch_pos = None
+                return False
+        if event_type != QEvent.Type.Wheel:
+            return False
+        # 标签栏上的滚轮也不驱动滚动：否则 QTabBar 会自己横向滚动标签，
+        # 或者把外层页面带着一起动。与触摸路径保持一致，标签栏始终静止。
+        if self._is_tab_bar_target(obj):
+            event.accept()
+            return True
         try:
             return self._handle_wheel(obj, event)
         except RuntimeError:
@@ -1039,13 +1163,15 @@ class ScrollPage(QScrollArea):
         self.layout.setContentsMargins(2, 10, 2, 4)
         self.layout.setSpacing(10)
         self.setWidget(self.content)
-        enable_kinetic_scrolling(self)
+        # 页面不再 grabTouchGesture：内层列表各自带 QScroller，若页面也戴一个，
+        # 同一次手指拖动会同时驱动两层滚动条，表现为来回回弹的抖动。
+        # 单指拖页面由 MouseWheelScrollFilter 在视口上直接处理。
 
     def showEvent(self, event) -> None:  # noqa: N802 (Qt API name)
         super().showEvent(event)
         if not getattr(self, "_wheel_installed", False):
             self._wheel_installed = True
-            # 内容在构造后才填充，第一次显示时再统一安装滚轮转发。
+            # 内容在构造后才填充，第一次显示时再统一安装滚轮 / 触摸转发。
             install_page_wheel_scrolling(self)
 
 
@@ -1216,7 +1342,8 @@ class PlainPage(QWidget):
         self.header_layout: QVBoxLayout | None = None
         self.footer_layout: QVBoxLayout | None = None
         outer.addWidget(self.scroll_area, 1)
-        enable_kinetic_scrolling(self.scroll_area)
+        # 与 ScrollPage 一样：页面本身不装 QScroller，避免和内层列表的
+        # 滚动手势叠加造成抖动；触摸由滚轮过滤器在视口上统一处理。
 
     def minimumSizeHint(self) -> QSize:  # noqa: N802 (Qt API name)
         """页面自己不需要最小高度：内容装不下时由页面滚动区滚动。"""
@@ -1279,12 +1406,6 @@ class PlainPage(QWidget):
             if widget is not None:
                 tallest = max(tallest, widget.minimumHeight())
         return tallest
-
-    def minimumSizeHint(self) -> QSize:  # noqa: N802 (Qt API name)
-        """最小高度加上内容真正需要的高度（布局据此给 400px 列表留位置）。"""
-
-        hint = super().minimumSizeHint()
-        return QSize(hint.width(), max(hint.height(), self.layoutMinimumHeight()))
 
     def sizeHint(self) -> QSize:  # noqa: N802 (Qt API name)
         """页面需要的高度按内容算（列表 400px 等），而不是视口高度。
@@ -1405,16 +1526,16 @@ class RunTabs(QTabWidget):
         self.close_requested = None
         self._on_close = on_close
         self._closing: set[str] = set()
-        # 最小高度只管“别被压成一条缝”。搜索结果页里这块嵌在可滚动页面中，
-        # 定太高会把下面的操作按钮挤出视野，所以取标签栏 + 一行的高度。
-        self.setMinimumHeight(64)
+        # 最小高度 = 标签栏 + 一屏进度区：窗口缩到最小时，进度条仍要可见，
+        # 列表由页面自己的滚动区承载。原先 64px 只够标签栏，进度条会被挤走；
+        # 而让 minimumSizeHint 跟着 400px 列表走又会撑破整个主窗口布局。
+        self.setMinimumHeight(190)
         self.tabCloseRequested.connect(self._on_tab_close_requested)
         tab_bar = self.tabBar()
         tab_bar.setToolTip(close_tip)
         tab_bar.setDrawBase(False)
-        # 样式表一旦接管 QTabBar 的绘制，Qt 就不再画默认的关闭图标，
-        # qss 里的 close-button 规则只有背景、没有图片，于是标签上的叉变成空白。
-        # 这里显式设置图标（Fusion 提供的标准图标，没有额外依赖）。
+        # qss 只给关闭按钮画背景，叉图标必须显式设置一次。
+        # 单一标准叉图标、不叠加文字兜底，保持简洁。
         self._close_icon = QApplication.style().standardIcon(
             QStyle.StandardPixmap.SP_TitleBarCloseButton
         )
@@ -1442,16 +1563,28 @@ class RunTabs(QTabWidget):
 
     # ---- tab buttons -------------------------------------------------------
     def _close_button(self, index: int, text: str) -> QToolButton:
+        """单一的叉图标关闭按钮：点击时请求关闭对应标签页。
+
+        根因修复：本类用 ``setTabsClosable(False)`` 自己管理关闭按钮，
+        ``QTabBar`` 因此不会发出 ``tabCloseRequested``。此前这里只摆了一个
+        图标按钮，却从未连接 ``clicked``，于是点了叉没有任何反应。现在把
+        按钮点击接到 ``_on_tab_close_requested``（它会走确认/停止回调并移除
+        标签页），与需求 2 一并修复。
+        """
+
         button = QToolButton()
         button.setObjectName("TabCloseButton")
         button.setToolTip(text)
         button.setIcon(self._close_icon)
         button.setIconSize(QSize(11, 11))
-        # 只画右边的“叉”图标。之前同时设置了文字 "×"，图标 + 文字会并排
-        # 出现，看起来像标签页上有两个删除图标。
         button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
-        button.setAutoRaise(True)
-        button.setCursor(Qt.CursorShape.ArrowCursor)
+        # 按 key 反查当前索引，而不是固定 index：关闭前面的标签后位置会变，
+        # 固定索引会点错任务。
+        bar = self.tabBar()
+        key = str(bar.tabData(index) or "")
+        button.clicked.connect(
+            lambda: self._on_tab_close_requested(self.index_of(key))
+        )
         return button
 
     def _set_tab_title(self, index: int, title: str) -> None:
@@ -1521,10 +1654,17 @@ class RunTabs(QTabWidget):
         return QSize(hint.width(), max(self.minimumHeight(), needed + frame))
 
     def minimumSizeHint(self) -> QSize:  # noqa: N802 (Qt API name)
-        """最小尺寸跟随当前页：外层布局据此给标签页留出列表需要的 400px。"""
+        """最小尺寸只保留标签栏 + 进度区，不把内层 400px 列表算进主窗口。
+
+        运行页自己带滚动区，列表装不下时由它自己滚动；若这里按 page.sizeHint()
+        报最小高度，主窗口的最小尺寸会被抬到 900px 以上，小窗口下各页被强行
+        拉伸、互相挤压，进度条反而跑出视口。
+        """
 
         hint = super().minimumSizeHint()
-        return QSize(hint.width(), max(hint.height(), self.sizeHint().height()))
+        return QSize(
+            hint.width(), max(hint.height(), self.minimumHeight())
+        )
 
     # ---- helpers -----------------------------------------------------------
     def keys(self) -> list[str]:
@@ -1623,6 +1763,8 @@ class RunTabs(QTabWidget):
             label.setParent(parent)
         self._empty_overlay = label
         label.setVisible(not self.keys())
+        # 初始为空时不要占用任务区的最小高度，避免结果页上方留出空白。
+        self.setMinimumHeight(190 if self.keys() else 0)
         self._place_empty_overlay()
 
     def _place_empty_overlay(self) -> None:
@@ -1648,9 +1790,13 @@ class RunTabs(QTabWidget):
         has_tabs = bool(self.keys())
         label.setVisible(not has_tabs)
         self.tabBar().setVisible(has_tabs)
+        # 空状态时不保留任务区的最小高度，否则提示文字上方会留出一大块空白；
+        # 有任务时恢复高度，保证进度条与列表可见。
         if has_tabs:
+            self.setMinimumHeight(190)
             label.raise_()
         else:
+            self.setMinimumHeight(0)
             self._place_empty_overlay()
 
 
@@ -3890,8 +4036,10 @@ class MainWindow(QMainWindow):
         }
 
     def _build_ui(self) -> None:
-        self.setWindowTitle(f"文件搜索 - 历史记录与变更追踪 - 作者：{AUTHOR_NAME}")
-        self.setWindowIcon(build_app_icon())
+        # 主窗口标题栏不再出现应用图标与“文件搜索”字样；系统托盘图标和
+        # 关于页里的应用介绍保持不变（它们是独立入口，不是窗口本身）。
+        self.setWindowTitle("历史记录与变更追踪")
+        self.setWindowIcon(QIcon())
         screen = QApplication.primaryScreen()
         if screen is not None:
             available = screen.availableGeometry()
@@ -4014,63 +4162,20 @@ class MainWindow(QMainWindow):
 
     def _build_header(self) -> QHBoxLayout:
         header = QHBoxLayout()
-        header.setSpacing(10)
+        header.setSpacing(0)
+        header.setContentsMargins(0, 0, 0, 0)
 
-        mark = QLabel("FS")
-        mark.setObjectName("AppMark")
-        mark.setFixedSize(38, 38)
-        mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        header.addWidget(mark)
-
-        title_column = QVBoxLayout()
-        title_column.setSpacing(0)
-        title = QLabel("文件搜索")
-        title.setObjectName("TitleLabel")
-        subtitle = QLabel("本地检索 · 变更追踪 · 文件复制 · 定时提醒")
-        subtitle.setObjectName("SubtitleLabel")
-        title_column.addWidget(title)
-        title_column.addWidget(subtitle)
-        header.addLayout(title_column)
-        header.addStretch(1)
-
-        # 同时运行的搜索 / 复制任务数量，点击直达搜索结果。
+        # 原作者名所在的一整行已彻底移除，不再放任何按钮、也不预留空白。
+        # 这里只保留一个“运行中任务数”提示：无任务时它自动隐藏，整行高度为 0；
+        # 有任务时才短暂出现，点击可直达搜索结果。
+        # 帮助 / 数据目录 / 导出数据库 / 收藏夹 / 窗口大小 / 退出等功能
+        # 已全部收进上方菜单栏，不再重复占用这一行。
         self.run_activity_label = QPushButton("")
         self.run_activity_label.setObjectName("GhostButton")
         self.run_activity_label.setVisible(False)
         self.run_activity_label.setToolTip("正在运行的搜索与复制任务数量；点击查看搜索结果")
         self.run_activity_label.clicked.connect(lambda: self._show_tab("results"))
         header.addWidget(self.run_activity_label)
-
-        self.help_button = QPushButton("帮助")
-        self.help_button.setObjectName("GhostButton")
-        self.help_button.setToolTip("使用说明、历史规则、启动与托盘设置、小提示")
-        self.help_button.clicked.connect(lambda: self.open_help(0))
-        header.addWidget(self.help_button)
-
-        self.data_directory_button = QPushButton("数据目录")
-        self.data_directory_button.setObjectName("GhostButton")
-        self.data_directory_button.setToolTip(f"历史数据库位置：{self.database_path}")
-        self.data_directory_button.clicked.connect(self._open_data_directory)
-        header.addWidget(self.data_directory_button)
-
-        self.more_button = QToolButton()
-        self.more_button.setText("更多")
-        self.more_button.setObjectName("MoreButton")
-        self.more_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        more_menu = QMenu(self.more_button)
-        export_action = more_menu.addAction("导出数据库副本")
-        export_action.triggered.connect(self.export_database_copy)
-        open_fav_action = more_menu.addAction("打开收藏夹目录")
-        open_fav_action.triggered.connect(self._open_favorites_root)
-        more_menu.addSeparator()
-        window_size_action = more_menu.addAction("窗口大小与位置")
-        window_size_action.setToolTip("设置最小窗口大小和下一次显示的大小与位置（带预览）")
-        window_size_action.triggered.connect(self.open_window_size_dialog)
-        more_menu.addSeparator()
-        quit_action = more_menu.addAction("退出")
-        quit_action.triggered.connect(self._quit_application)
-        self.more_button.setMenu(more_menu)
-        header.addWidget(self.more_button)
         return header
 
     def _build_settings_tab(self) -> QWidget:
@@ -6279,19 +6384,8 @@ class MainWindow(QMainWindow):
             f"成功 {summary.copied_files} 个，跳过 {summary.skipped_files} 个，"
             f"失败 {summary.failed_files} 个。"
         )
-        if (
-            run.automated
-            and self.tray_icon is not None
-            and not self._is_quiet_now()
-        ):
-            self.tray_icon.showMessage(
-                "文件搜索 · 定时复制完成",
-                f"任务：{_shorten(summary.task_name, 40)}\n"
-                f"成功 {summary.copied_files}，跳过 {summary.skipped_files}，"
-                f"失败 {summary.failed_files}",
-                QSystemTrayIcon.MessageIcon.Information,
-                6000,
-            )
+        # 任务完成后的结果不再弹出系统通知。结果数据已在上面照常入库、
+        # 写入日志并更新标签页徽标，用户仍可在历史记录中手动查看。
 
     def _on_copy_failed(self, message: str) -> None:
         run = self._running_for(self.sender())
@@ -6337,10 +6431,14 @@ class MainWindow(QMainWindow):
             self._show_error("文件复制失败", message)
 
     def _on_copy_thread_finished(self) -> None:
-        run = self._run_for_worker(self.sender())
-        worker = run.worker if run is not None else None
+        worker = self.sender()
+        run = self._run_for_worker(worker)
         if run is None:
             if worker is not None and worker.parent() is self:
+                try:
+                    worker.wait(5000)
+                except Exception:
+                    pass
                 worker.deleteLater()
             return
         self._mark_run_done(run)
@@ -6350,6 +6448,10 @@ class MainWindow(QMainWindow):
             self._remove_run(run.key)
         self._set_copy_running(False)
         if worker is not None:
+            try:
+                worker.wait(5000)
+            except Exception:
+                pass
             worker.deleteLater()
         self._update_run_badges()
 
@@ -6604,7 +6706,7 @@ class MainWindow(QMainWindow):
         # 没有任务时占位页不需要撑满：让标签页整体能缩到内容高度，
         # 下面的操作按钮才不会被挤出视野。
         self.results_tabs.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum
         )
         self.results_placeholder_label = QLabel(
             "开始搜索后，每个任务会在这里单独占一个标签页；\n"
@@ -6637,19 +6739,22 @@ class MainWindow(QMainWindow):
         page.result_filter_bar = self.result_filter_bar
         page.result_filter_button = self.result_filter_button
 
-        header = QHBoxLayout()
-        header.setSpacing(8)
-        header.addStretch(1)
-        header.addWidget(self.result_filter_button)
-        layout.addLayout(header)
-
         # 当前标签页的统计与对比信息（切换标签页时按该任务的数据刷新）。
-        layout.addLayout(self._build_stats_row())
+        # 筛选按钮并入统计行右端，不再单独占一整行：既去掉结果页上方的空白，
+        # 又保持按钮靠右（筛选面板向左展开不会越过窗口左边缘）。
+        stats_row = self._build_stats_row()
+        stats_row.addWidget(self.result_filter_button)
+        layout.addLayout(stats_row)
 
         self.comparison_label = WrapLabel(
             "尚未进行搜索。完成搜索后，这里会显示本次搜索合并了哪些历史记录。"
         )
         self.comparison_label.setObjectName("ComparisonLabel")
+        # 对比说明只占自身文字高度，不参与垂直拉伸：否则窗口变高时它会
+        # 撑出一大块空白，把下面的结果区推得很远。
+        cp = self.comparison_label.sizePolicy()
+        cp.setVerticalPolicy(QSizePolicy.Policy.Fixed)
+        self.comparison_label.setSizePolicy(cp)
         layout.addWidget(self.comparison_label)
 
         # 标签页区按内容高度占位（列表本身至少 400px），页面负责整体滚动。
@@ -6685,6 +6790,9 @@ class MainWindow(QMainWindow):
             actions.addWidget(button)
         actions.addStretch(1)
         layout.addLayout(actions)
+        # 剩余垂直空间吸收到底部：内容（统计、对比、标签区、按钮）保持
+        # 顶部紧凑排列，窗口变高时不在上方留下大片空白。
+        layout.addStretch(1)
 
         self._filter_timer = QTimer(self)
         self._filter_timer.setSingleShot(True)
@@ -6705,6 +6813,11 @@ class MainWindow(QMainWindow):
         for key, label_text, color, background, border in STAT_CARDS:
             pill = QFrame()
             pill.setObjectName("StatPill")
+            # 统计卡片保持自身高度，不随页面一起被垂直拉伸，避免结果页
+            # 空状态下卡片被撑得很高、下方出现大片空白。
+            pill.setSizePolicy(
+                QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed
+            )
             pill.setStyleSheet(
                 f"QFrame#StatPill {{ background: {background}; border: 1px solid {border};"
                 " border-radius: 11px; }"
@@ -9099,10 +9212,14 @@ class MainWindow(QMainWindow):
             self._show_error("搜索失败", message)
 
     def _on_search_thread_finished(self) -> None:
-        run = self._run_for_worker(self.sender())
-        worker = run.worker if run is not None else None
+        worker = self.sender()
+        run = self._run_for_worker(worker)
         if run is None:
             if worker is not None and worker.parent() is self:
+                try:
+                    worker.wait(5000)
+                except Exception:
+                    pass
                 worker.deleteLater()
             return
         self._mark_run_done(run)
@@ -9122,6 +9239,12 @@ class MainWindow(QMainWindow):
         if self._current_search_run() is run:
             self._update_placeholder()
         if worker is not None:
+            # finished 信号到达时线程已接近结束；显式等待线程真正退出，
+            # 避免在线程仍在收尾时销毁 QThread 对象触发访问冲突（闪退）。
+            try:
+                worker.wait(5000)
+            except Exception:
+                pass
             worker.deleteLater()
         self._sync_run_flags()
         self._update_task_buttons()
@@ -10040,23 +10163,9 @@ class MainWindow(QMainWindow):
     def _notify_changes(self, summary: SearchSummary, changes: int) -> None:
         if self._is_quiet_now():
             return
-        title = "文件搜索 · 定时任务发现变化"
-        message = (
-            f"任务：{_shorten(display_query(summary.options.term), 40)}\n"
-            f"目录：{_shorten_middle(summary.options.root, 70)}\n"
-            f"新增 {summary.counts.get('new', 0)}，"
-            f"删除 {summary.counts.get('deleted', 0)}，"
-            f"修改 {summary.counts.get('modified', 0)}"
-            f"（共 {summary.counts.get('total', 0)} 条结果）"
-        )
-        if self.tray_icon is not None:
-            self.tray_icon.showMessage(
-                title,
-                message,
-                QSystemTrayIcon.MessageIcon.Information,
-                9000,
-            )
-        QApplication.alert(self, 2500)
+        # 任务完成后的结果不再弹出系统通知、也不再闪烁任务栏。变化记录已由
+        # 调用方照常保存，用户可在历史记录里手动查看；这里只保留一行状态栏
+        # 提示，让界面仍能反映任务刚结束。
         self.status_label.setText(f"定时任务发现 {changes} 处变化。")
 
     def _load_notice_record(self) -> None:
