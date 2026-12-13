@@ -856,24 +856,36 @@ QProgressBar {
 }
 
 /* 复制任务的进度条要看得清：覆盖上面的“细线”默认样式（min/max-height
-   必须显式写回，否则会被 4px 的默认值压扁）。 */
+   必须显式写回，否则会被 4px 的默认值压扁）。圆角取高度的一半，
+   整条进度看起来是圆头的胶囊，而不是方角矩形。 */
 QProgressBar#CopyProgress {
     border: 1px solid #DDE7FB;
     background: #EEF3FF;
     min-height: 20px;
     max-height: 20px;
+    border-radius: 10px;
 }
 
 QProgressBar#CopyFileProgress {
     border: 1px solid #E3EAF6;
     background: #F2F6FF;
-    min-height: 16px;
-    max-height: 16px;
+    min-height: 18px;
+    max-height: 18px;
+    border-radius: 9px;
 }
 
 QProgressBar::chunk {
     background: #2563EB;
     border-radius: 2px;
+}
+
+/* 圆角进度条里的填充块同样收成圆头，两端才不会露出方角。 */
+QProgressBar#CopyProgress::chunk {
+    border-radius: 9px;
+}
+
+QProgressBar#CopyFileProgress::chunk {
+    border-radius: 8px;
 }
 
 /* 列表 / 表格：至少 400px 高；名称列完整显示（不省略、必要时换行）。 */

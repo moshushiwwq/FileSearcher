@@ -1596,11 +1596,15 @@ class RunTabs(QTabWidget):
         tab_bar.setExpanding(False)
         self.stop_button: QPushButton | None = None
         self.clear_button: QPushButton | None = None
+        self._tools_layout: QHBoxLayout | None = None
+        self._tools_widget: QWidget | None = None
         if add_tools:
             tools = QWidget()
             tools_layout = QHBoxLayout(tools)
             tools_layout.setContentsMargins(0, 2, 4, 0)
             tools_layout.setSpacing(4)
+            self._tools_layout = tools_layout
+            self._tools_widget = tools
             self.stop_button = QPushButton("停止当前")
             self.stop_button.setObjectName("TabToolButton")
             self.stop_button.setToolTip("停止正在显示的标签页对应的任务")
@@ -1613,6 +1617,26 @@ class RunTabs(QTabWidget):
             tools_layout.addWidget(self.clear_button)
             self.setCornerWidget(tools, Qt.Corner.TopRightCorner)
             tools.show()
+
+    def add_corner_widget(self, widget: QWidget) -> None:
+        """把一个按钮放进标签栏右上角（如“筛选”）。
+
+        以前复制结果页在标签栏上方单独留一整行放“筛选”按钮，标签上面因此
+        空出一大块。并进标签栏后，这行空白直接消失；按钮随标签栏一起显隐，
+        没有任务时也不会占位。
+        """
+
+        if self._tools_layout is None:
+            tools = QWidget()
+            tools_layout = QHBoxLayout(tools)
+            tools_layout.setContentsMargins(0, 2, 4, 0)
+            tools_layout.setSpacing(4)
+            self._tools_layout = tools_layout
+            self._tools_widget = tools
+            self.setCornerWidget(tools, Qt.Corner.TopRightCorner)
+            tools.show()
+        self._tools_layout.insertWidget(0, widget)
+        widget.show()
 
     # ---- tab buttons -------------------------------------------------------
     def _close_button(self, index: int, text: str) -> QToolButton:
@@ -5409,7 +5433,7 @@ class MainWindow(QMainWindow):
         try:
             runs = self.database.list_scheduled_task_runs()
         except Exception as exc:
-            self._show_error("读取定时任务记录失败", str(exc))
+            self._notify_status(f"读取定时任务记录失败：{exc}")
             return
         self._scheduled_runs = {run.id: run for run in runs}
         if not hasattr(self, "schedule_runs_list"):
@@ -5816,11 +5840,8 @@ class MainWindow(QMainWindow):
         )
         layout = page.layout
 
-        # 顶部不再重复写“复制结果”四个字：筛选按钮 + 每个任务自己的标签页。
-        header = QHBoxLayout()
-        header.setSpacing(8)
-        header.addStretch(1)
-        # 复制结果的筛选同样收进按钮，每个任务标签页里都能用。
+        # 顶部不再留一整行：筛选按钮并进标签栏右上角，标签上方不再空一条。
+        # 筛选同样收进按钮，每个任务标签页里都能用。
         self.copy_result_filter_bar = ResultFilterBar(
             show_folder=False, show_kind=False, compact=True
         )
@@ -5833,8 +5854,6 @@ class MainWindow(QMainWindow):
         self.copy_result_filter_bar.clear_button.clicked.connect(
             self.copy_result_filter_button.close_popup
         )
-        header.addWidget(self.copy_result_filter_button)
-        layout.addLayout(header)
 
         # 每个复制任务一个标签页；定时复制任务同样在运行时出现，并带“定时任务”标识。
         # 没有任务时不放任何“占位标签页”：空状态只用下面这段提示文字表示，
@@ -5844,6 +5863,8 @@ class MainWindow(QMainWindow):
             on_close=self._on_copy_tab_closed,
         )
         self.copy_results_tabs.close_requested = self._on_copy_tab_close_requested
+        # 筛选按钮与“停止当前 / 清除已结束”同处标签栏右上角，省掉整行空白。
+        self.copy_results_tabs.add_corner_widget(self.copy_result_filter_button)
         # 没有任务时隐藏标签栏；不再放透明占位层（它会挡住控件调试的点击）。
         self.copy_results_tabs.tabBar().setVisible(False)
         layout.addWidget(self.copy_results_tabs, 1)
@@ -6920,7 +6941,7 @@ class MainWindow(QMainWindow):
         try:
             runs = self.database.list_copy_runs()
         except Exception as exc:
-            self._show_error("读取复制记录失败", str(exc))
+            self._notify_status(f"读取复制记录失败：{exc}")
             return
         self._copy_runs = {run.id: run for run in runs}
         if hasattr(self, "copy_runs_count_badge"):
@@ -7087,7 +7108,8 @@ class MainWindow(QMainWindow):
         run = self._selected_copy_run()
         if run is None:
             return
-        self._open_path(run.destination, "无法打开复制目标")
+        # 打开记录时目标目录若已被移动/删除，只在状态栏说明，不弹窗。
+        self._open_path(run.destination, "无法打开复制目标", silent=True)
 
     def _delete_selected_copy_run(self) -> None:
         run = self._selected_copy_run()
@@ -10083,7 +10105,7 @@ class MainWindow(QMainWindow):
         try:
             tasks = self.database.list_scheduled_tasks()
         except Exception as exc:
-            self._show_error("读取定时任务失败", str(exc))
+            self._notify_status(f"读取定时任务失败：{exc}")
             return
         self._scheduled_tasks = {task.id: task for task in tasks}
         previous = select_id
@@ -10790,7 +10812,7 @@ class MainWindow(QMainWindow):
                 source=None if source == "all" else source
             )
         except Exception as exc:
-            self._show_error("读取历史记录失败", str(exc))
+            self._notify_status(f"读取历史记录失败：{exc}")
             return
 
         self._history_records = {record.id: record for record in records}
@@ -11102,10 +11124,11 @@ class MainWindow(QMainWindow):
         try:
             data = self.database.get_search(record_id)
         except Exception as exc:
-            self._show_error("读取历史记录失败", str(exc))
+            # 打开记录失败只在状态栏提示，不弹窗打断浏览。
+            self._notify_status(f"读取历史记录失败：{exc}")
             return
         if data is None:
-            self._show_warning("记录不存在", "这条搜索记录可能已经被删除。")
+            self._notify_status("这条搜索记录可能已经被删除，正在刷新记录列表。")
             self._refresh_history()
             return
 
@@ -12228,9 +12251,20 @@ class MainWindow(QMainWindow):
             "可以直接用任意 SQLite 查看工具打开，不会影响正在运行的程序。",
         )
 
-    def _open_path(self, path: str, error_title: str) -> None:
+    def _open_path(
+        self, path: str, error_title: str, *, silent: bool = False
+    ) -> None:
+        """在资源管理器里打开路径。
+
+        ``silent=True`` 用于“打开记录”这类操作：目标文件夹被移动或删除时只在
+        状态栏说明，不弹模态框打断操作。
+        """
+
         if not path or not os.path.exists(path):
-            self._show_warning(error_title, f"路径不存在：\n{path}")
+            if silent:
+                self._notify_status(f"{error_title}：路径不存在 {path}")
+            else:
+                self._show_warning(error_title, f"路径不存在：\n{path}")
             return
         try:
             if hasattr(os, "startfile"):
@@ -12238,7 +12272,19 @@ class MainWindow(QMainWindow):
             else:
                 QDesktopServices.openUrl(QUrl.fromLocalFile(path))
         except Exception as exc:
-            self._show_warning(error_title, f"{exc}\n\n{path}")
+            if silent:
+                self._notify_status(f"{error_title}：{exc}")
+            else:
+                self._show_warning(error_title, f"{exc}\n\n{path}")
+
+    def _notify_status(self, text: str) -> None:
+        """非致命的读取 / 打开失败只在状态栏说明，不弹模态框。"""
+
+        label = getattr(self, "status_label", None)
+        if label is None:
+            return
+        label.setText(text)
+        label.setToolTip(text)
 
     def _confirm(self, title: str, text: str, accept_text: str) -> bool:
         box = QMessageBox(self)
