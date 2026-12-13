@@ -1019,12 +1019,13 @@ class TabChromeTests(_Base):
             )
             self.assertTrue(str(bar.tabData(index) or "").strip())
 
-        # 关掉所有任务后，标签栏收起、提示文字显示，标签数归零。
+        # 关掉所有任务后，标签栏收起、标签数归零；空状态不再用透明占位层
+        # （它会挡住控件调试的点击），所以这里只检查标签栏与标签数。
         self.window._remove_run(run.key)
         self.app.processEvents()
         self.assertEqual(self.window.results_tabs.count(), 0)
         self.assertFalse(bar.isVisible())
-        self.assertTrue(self.window.results_placeholder_label.isVisible())
+        self.assertFalse(hasattr(self.window, "results_placeholder_label"))
 
     def test_removing_title_leaves_no_blank_area(self) -> None:
         """去掉“搜索结果”标题后，页面上不应残留一整块空白。"""

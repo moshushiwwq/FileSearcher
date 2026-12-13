@@ -37,6 +37,49 @@ class FavoritesError(Exception):
     """A user-facing favorites error."""
 
 
+class FavoriteCancelled(FavoritesError):
+    """The user cancelled a favorites copy run."""
+
+
+# 收藏单个文件时的分块大小：1MB 一块，既能回报字节进度，也不会拖慢复制。
+_COPY_CHUNK = 1024 * 1024
+
+
+def _copy_with_progress(
+    source: Path,
+    target: Path,
+    *,
+    on_bytes=None,
+    should_stop=None,
+) -> None:
+    """Copy *source* to *target*, reporting bytes and honouring cancellation."""
+
+    try:
+        with open(source, "rb") as reader, open(target, "wb") as writer:
+            while True:
+                if should_stop is not None and should_stop():
+                    raise FavoriteCancelled("已取消收藏")
+                chunk = reader.read(_COPY_CHUNK)
+                if not chunk:
+                    break
+                writer.write(chunk)
+                if on_bytes is not None:
+                    on_bytes(len(chunk))
+        shutil.copystat(source, target)
+    except FavoriteCancelled:
+        try:
+            target.unlink()
+        except OSError:
+            pass
+        raise
+    except OSError:
+        try:
+            target.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def sanitize_folder_name(raw: str) -> str:
     """Return a safe, non-empty category folder name."""
 
@@ -196,12 +239,21 @@ class FavoritesManager:
 
     # --------------------------------------------------------------- files ---
     def add_files(
-        self, folder: FavoriteFolderRecord, paths: Sequence[str]
+        self,
+        folder: FavoriteFolderRecord,
+        paths: Sequence[str],
+        *,
+        progress=None,
+        should_stop=None,
     ) -> tuple[list[FavoriteFileRecord], list[str], list[str]]:
         """Copy *paths* into *folder*.
 
         Returns ``(added, skipped, errors)``.  Already-favorited source paths
         are skipped instead of creating duplicate copies.
+
+        ``progress`` 是可选的进度回调：每处理一个文件、每复制 1MB 都会收到
+        一个字典（字段与复制任务一致），用于把收藏进度显示到“复制结果”。
+        ``should_stop`` 返回 True 时抛出 :class:`FavoriteCancelled`。
         """
 
         directory = self.folder_dir(folder)
@@ -218,21 +270,121 @@ class FavoritesManager:
         skipped: list[str] = []
         errors: list[str] = []
 
+        total_files = len(paths)
+        total_bytes = 0
         for raw_path in paths:
+            try:
+                total_bytes += int(os.path.getsize(raw_path))
+            except OSError:
+                continue
+        counters = {"done_files": 0, "done_bytes": 0, "copied": 0, "skipped": 0, "failed": 0}
+
+        def report(status: str, **extra) -> None:
+            if progress is None:
+                return
+            payload = {
+                "phase": "copying",
+                "status": status,
+                "total_files": total_files,
+                "total_bytes": total_bytes,
+                "done_files": counters["done_files"],
+                "done_bytes": counters["done_bytes"],
+                "copied": counters["copied"],
+                "skipped": counters["skipped"],
+                "failed": counters["failed"],
+                "percent": (
+                    counters["done_files"] / total_files * 100.0
+                    if total_files
+                    else 0.0
+                ),
+                "speed": 0.0,
+            }
+            payload.update(extra)
+            try:
+                progress(payload)
+            except Exception:
+                pass
+
+        def finish_file(status: str, **extra) -> None:
+            counters["done_files"] += 1
+            if status in counters:
+                counters[status] += 1
+            report(status, **extra)
+
+        for raw_path in paths:
+            if should_stop is not None and should_stop():
+                raise FavoriteCancelled("已取消收藏")
             source = Path(raw_path)
             if not source.is_file():
                 errors.append(f"不是可复制的文件：{source}")
+                finish_file("failed", source=str(source), target="", message="不是可复制的文件")
                 continue
+            try:
+                size = int(source.stat().st_size)
+            except OSError:
+                size = 0
             if path_key(str(source)) in existing_sources:
                 skipped.append(str(source))
+                finish_file(
+                    "skipped",
+                    source=str(source),
+                    target="",
+                    message="已经收藏过",
+                    file_size=size,
+                    file_done=size,
+                    file_percent=100.0,
+                )
                 continue
             filename = unique_filename(directory, source.name)
             target = directory / filename
+            if should_stop is not None and should_stop():
+                raise FavoriteCancelled("已取消收藏")
+            copied_bytes = 0
+
+            def on_bytes(chunk: int, _size: int = size) -> None:
+                nonlocal copied_bytes
+                copied_bytes += max(0, chunk)
+                percent = (
+                    min(100.0, copied_bytes / _size * 100.0) if _size else 100.0
+                )
+                report(
+                    "copying",
+                    source=str(source),
+                    target=str(target),
+                    message="",
+                    file_size=_size,
+                    file_done=copied_bytes,
+                    file_percent=percent,
+                )
+
+            report(
+                "copying",
+                source=str(source),
+                target=str(target),
+                message="",
+                file_size=size,
+                file_done=0,
+                file_percent=0.0,
+            )
             try:
-                shutil.copy2(source, target)
+                _copy_with_progress(
+                    source, target, on_bytes=on_bytes, should_stop=should_stop
+                )
+            except FavoriteCancelled:
+                raise
             except OSError as exc:
                 errors.append(f"{source.name}：{exc}")
+                finish_file(
+                    "failed",
+                    source=str(source),
+                    target=str(target),
+                    message=str(exc),
+                    file_size=size,
+                    file_done=0,
+                    file_percent=0.0,
+                )
                 continue
+            counters["done_bytes"] += size
             try:
                 stat = target.stat()
                 file_id = self.database.add_favorite_file(
@@ -249,6 +401,15 @@ class FavoritesManager:
                 except OSError:
                     pass
                 errors.append(f"{source.name}：{exc}")
+                finish_file(
+                    "failed",
+                    source=str(source),
+                    target=str(target),
+                    message=str(exc),
+                    file_size=size,
+                    file_done=0,
+                    file_percent=0.0,
+                )
                 continue
             existing_sources.add(path_key(str(source)))
             added.append(
@@ -263,6 +424,15 @@ class FavoritesManager:
                     mtime=float(stat.st_mtime),
                     added_at=now_iso(),
                 )
+            )
+            finish_file(
+                "copied",
+                source=str(source),
+                target=str(target),
+                message="",
+                file_size=size,
+                file_done=size,
+                file_percent=100.0,
             )
         return added, skipped, errors
 

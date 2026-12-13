@@ -41,6 +41,7 @@ from PyQt6.QtGui import (
     QAction,
     QActionGroup,
     QColor,
+    QCursor,
     QDesktopServices,
     QDoubleValidator,
     QIcon,
@@ -53,7 +54,8 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import (
     QAbstractItemView,
-    QAbstractSpinBox,    QApplication,
+    QAbstractSpinBox,
+    QApplication,
     QButtonGroup,
     QCheckBox,
     QComboBox,
@@ -94,6 +96,7 @@ from PyQt6.QtWidgets import (
     QTableWidgetItem,
     QTimeEdit,
     QToolButton,
+    QToolTip,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -131,7 +134,7 @@ from .copier import (
     parse_filter_text,
     validate_copy_options,
 )
-from .copy_worker import CopyWorker
+from .copy_worker import CopyWorker, FavoriteCopyWorker
 from .database import (
     SOURCE_MANUAL,
     SOURCE_SCHEDULE,
@@ -191,8 +194,9 @@ STAT_CARDS = (
 )
 
 AUTHOR_NAME = "魔术师"
-GITHUB_URL = "https://github.com/moshushiwwq"
-GITHUB_DISPLAY = "www.GitHub.com/moshushiwwq"
+GITHUB_URL = "https://github.com/moshushiwwq/FileSearcher"
+GITHUB_DISPLAY = "github.com/moshushiwwq/FileSearcher"
+GITHUB_ISSUES_URL = "https://github.com/moshushiwwq/FileSearcher/issues"
 
 
 def build_app_icon() -> QIcon:
@@ -1499,6 +1503,53 @@ class ContentStack(QStackedWidget):
         return QSize(hint.width(), max(hint.height(), needed))
 
 
+class _RunTabBar(QTabBar):
+    """任务标签栏：按任务状态给标签铺底色。
+
+    Qt 的样式表不能按“单个标签的数据”上色，所以底色由这里自绘：
+    运行中 = 淡绿，停止中/已停止/失败 = 浅红，已结束 = 白。
+    样式表里 RunTabs 的标签背景改成透明，自绘的颜色才不会被盖住。
+    """
+
+    STATE_COLORS = {
+        "running": "#E4F7EA",   # 运行中：淡绿
+        "stopping": "#FCE8E8",  # 停止中：浅红
+        "canceled": "#FCE8E8",  # 已停止：浅红
+        "failed": "#FCE8E8",    # 失败：浅红
+        "done": "#FFFFFF",      # 已结束：白
+    }
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._states: dict[str, str] = {}
+
+    def set_states(self, states: dict[str, str]) -> None:
+        if states == self._states:
+            return
+        self._states = dict(states)
+        self.update()
+
+    def state_color(self, index: int) -> str:
+        key = str(self.tabData(index) or "")
+        return self.STATE_COLORS.get(self._states.get(key, ""), "")
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        for index in range(self.count()):
+            color = self.state_color(index)
+            if not color:
+                continue
+            rect = self.tabRect(index)
+            if rect.isEmpty():
+                continue
+            painter.setBrush(QColor(color))
+            painter.drawRoundedRect(QRectF(rect).adjusted(1, 2, -1, 0), 9, 9)
+        painter.end()
+        super().paintEvent(event)
+
+
 class RunTabs(QTabWidget):
     """同时运行的多个任务：每个任务一个可关闭的标签页。
 
@@ -1516,6 +1567,8 @@ class RunTabs(QTabWidget):
     ) -> None:
         super().__init__(parent)
         self.setObjectName("RunTabs")
+        # 自绘标签底色（运行 / 停止 / 结束）。
+        self.setTabBar(_RunTabBar(self))
         self.setDocumentMode(True)
         self.setMovable(False)
         self.setTabsClosable(False)
@@ -1782,22 +1835,31 @@ class RunTabs(QTabWidget):
         self._place_empty_overlay()
 
     def update_empty_overlay(self) -> None:
-        """任务有无变化后同步提示的显隐与位置。"""
+        """任务有无变化后同步提示的显隐与位置。
+
+        空状态提示层已经移除（它只是一块透明控件，会挡住控件调试的点击），
+        没有任务时只收起标签栏；有任务时恢复高度。
+        """
 
         label = getattr(self, "_empty_overlay", None)
-        if label is None:
-            return
         has_tabs = bool(self.keys())
-        label.setVisible(not has_tabs)
+        if label is not None:
+            label.setVisible(not has_tabs)
         self.tabBar().setVisible(has_tabs)
-        # 空状态时不保留任务区的最小高度，否则提示文字上方会留出一大块空白；
-        # 有任务时恢复高度，保证进度条与列表可见。
         if has_tabs:
             self.setMinimumHeight(190)
-            label.raise_()
+            if label is not None:
+                label.raise_()
         else:
             self.setMinimumHeight(0)
             self._place_empty_overlay()
+
+    def set_states(self, states: dict[str, str]) -> None:
+        """更新每个任务标签的状态（用于按状态上色）。"""
+
+        bar = self.tabBar()
+        if isinstance(bar, _RunTabBar):
+            bar.set_states(states)
 
 
 class FilterMenuButton(QToolButton):
@@ -1820,7 +1882,9 @@ class FilterMenuButton(QToolButton):
         super().__init__(parent)
         self.setObjectName("FilterMenuButton")
         self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-        self.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        # 单击直接展开筛选面板：不再挂菜单（挂菜单时第一下只会弹出
+        # “打开筛选面板”，要点第二下才真正打开，等于多一次点击）。
+        self.setPopupMode(QToolButton.ToolButtonPopupMode.DelayedPopup)
         self._base_title = title
         self._summary = summary
         self.setText(title)
@@ -1853,9 +1917,8 @@ class FilterMenuButton(QToolButton):
         self._closing_row = row
         self.popup_clear_button.clicked.connect(self.close_popup)
         self.popup_close_button.clicked.connect(self.close_popup)
-        menu = QMenu(self)
-        menu.addAction("打开筛选面板").triggered.connect(self.open_popup)
-        self.setMenu(menu)
+        # 单击按钮 = 打开筛选面板（一步到位）。
+        self.clicked.connect(self.open_popup)
 
     @property
     def popup(self) -> QWidget:
@@ -2025,13 +2088,15 @@ def result_header(
     automated: bool = False,
     badge_text: str = "共 0 条",
     hint: str = "",
-) -> tuple[QHBoxLayout, QLabel, QLabel]:
+) -> tuple[QHBoxLayout, QLabel, QLabel, QLabel]:
     """结果标签页的标题行：定时任务在这里被明确标出。"""
 
     row = QHBoxLayout()
     row.setSpacing(8)
     title_label = QLabel(title)
-    title_label.setObjectName("PanelTitle")
+    # 任务标题（关键字）属于内容而非说明文字，用独立名字，避免被
+    # “去掉说明性文字”的统一清理误伤。
+    title_label.setObjectName("RunTitle")
     row.addWidget(title_label)
     if automated:
         tag = QLabel("定时任务")
@@ -2041,12 +2106,17 @@ def result_header(
     badge = QLabel(badge_text)
     badge.setObjectName("CountBadge")
     row.addWidget(badge)
-    if hint:
-        hint_label = QLabel(hint)
-        hint_label.setObjectName("HintLabel")
-        row.addWidget(hint_label)
+    # 提示标签始终创建（即使当前无文字），结果页直接持有它来更新状态。
+    # 之前调用方用 itemAt(count-1).widget() 取提示标签，但布局末尾是
+    # addStretch(1)，取到的是拉伸项（widget() 为 None），于是 run_hint
+    # 属性为空，“运行中”状态永远不更新。
+    hint_label = QLabel(hint)
+    # 状态（运行中 / 已完成）是功能性信息，单独命名，不参与说明文字清理。
+    hint_label.setObjectName("RunStatus")
+    hint_label.setVisible(bool(hint))
+    row.addWidget(hint_label)
     row.addStretch(1)
-    return row, title_label, badge
+    return row, title_label, badge, hint_label
 
 
 def configure_result_table(table: ResultsTable) -> None:
@@ -2436,6 +2506,33 @@ class ResultFilterBar(QWidget):
         self.mtime_between_label.setVisible(time_on)
 
 
+class ChevronComboBox(QComboBox):
+    """右侧带选择图标的下拉框。
+
+    样式表给 ``QComboBox::drop-down`` 定了宽度却没有给 ``::down-arrow``
+    指定图片，Windows 下自带的箭头就不再绘制，选择框右边看起来是空的。
+    这里在控件右侧自绘一个箭头，保证“点这里可以选择”这件事看得见。
+    """
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pen = QPen(QColor("#64748B"), 1.6)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        center_x = self.width() - 13
+        center_y = self.height() // 2
+        painter.drawLine(
+            QPoint(center_x - 4, center_y - 2), QPoint(center_x, center_y + 2)
+        )
+        painter.drawLine(
+            QPoint(center_x, center_y + 2), QPoint(center_x + 4, center_y - 2)
+        )
+        painter.end()
+
+
 class FavoriteFolderDialog(QDialog):
     """Choose an existing favorite folder or type a new one."""
 
@@ -2458,7 +2555,7 @@ class FavoriteFolderDialog(QDialog):
         title.setObjectName("DialogTitle")
         layout.addWidget(title)
 
-        self.combo = QComboBox()
+        self.combo = ChevronComboBox()
         self.combo.setEditable(True)
         self.combo.addItems(folder_names)
         self.combo.setCurrentIndex(-1)
@@ -3158,7 +3255,7 @@ class HelpDialog(QDialog):
         version.setObjectName("AboutVersion")
         text_column.addWidget(version)
         description = QLabel(
-            "本地检索 · 变更追踪 · 文件夹搜索 · 定时任务 · 收藏夹\n"
+            "本地检索 · 变更追踪 · 文件夹搜索 · 定时任务 · 文件复制 · 收藏夹\n"
             "所有数据只保存在本机，不会上传。"
         )
         description.setObjectName("AboutDescription")
@@ -3218,18 +3315,17 @@ class HelpDialog(QDialog):
         open_github.clicked.connect(
             lambda: QDesktopServices.openUrl(QUrl(GITHUB_URL))
         )
+        open_issues = QPushButton("反馈问题")
+        open_issues.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl(GITHUB_ISSUES_URL))
+        )
         buttons.addWidget(open_data)
         buttons.addWidget(open_favorites)
         buttons.addWidget(open_github)
+        buttons.addWidget(open_issues)
         buttons.addStretch(1)
         layout.addLayout(buttons)
 
-        footer = QLabel(
-            "项目地址：" + GITHUB_DISPLAY + "  ·  所有记录与收藏文件只保存在本机。"
-        )
-        footer.setObjectName("HintLabel")
-        footer.setWordWrap(True)
-        layout.addWidget(footer)
         layout.addStretch(1)
         return page
 
@@ -3889,6 +3985,338 @@ class CopyTaskDialog(QDialog):
         return self._values
 
 
+# 纯说明性文字的 objectName：界面上只留功能性内容，这些标签在构建完成后
+# 统一清空并隐藏（见 MainWindow._strip_explanatory_labels）。
+_EXPLANATORY_LABELS = frozenset({"HintLabel", "PanelTitle"})
+
+
+class _HighlightOverlay(QWidget):
+    """置顶高亮框：只画一圈红色边框，内部完全透明（自绘，避免样式表在
+    透明顶层窗口上偶发不渲染的问题）。"""
+
+    def __init__(self) -> None:
+        super().__init__(
+            None,
+            Qt.WindowType.Tool
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.WindowTransparentForInput,
+        )
+        self.setObjectName("WidgetInspectorHighlight")
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        painter = QPainter(self)
+        pen = QPen(QColor("#e03131"), 2)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(self.rect().adjusted(1, 1, -2, -2))
+
+
+class _InspectorWindow(QWidget):
+    """控件调试信息窗口：显示被选中控件的信息，关闭即退出调试模式。"""
+
+    closed = pyqtSignal()
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        super().closeEvent(event)
+        self.closed.emit()
+
+
+class _WidgetInspector(QObject):
+    """调试用“控件选择器”：以独立窗口显示选中控件的名称与信息。
+
+    - 开启后鼠标变十字，悬停控件用红色边框高亮（内部完全透明，不遮挡内容）。
+    - 点击控件：信息写入独立调试窗口，并自动把控件名称复制到剪贴板。
+    - 调试窗口自带“复制名称 / 关闭调试”按钮，关闭窗口即退出调试模式，
+      不再依赖菜单或快捷键，避免出现“无法退出”。
+    """
+
+    def __init__(self, host: "MainWindow") -> None:
+        super().__init__(host)
+        self.host = host
+        self.enabled = False
+        self._current: QWidget | None = None
+        self._prev_cursor: QCursor | None = None
+
+        # 高亮层：只画红色边框，内部透明；置顶以保证不被主窗口遮挡。
+        self._highlight = _HighlightOverlay()
+        self._highlight.hide()
+
+        self.window = self._build_window()
+
+    # ---- 调试窗口 -----------------------------------------------------------
+    def _build_window(self) -> "_InspectorWindow":
+        win = _InspectorWindow(
+            self.host,
+            Qt.WindowType.Window | Qt.WindowType.WindowStaysOnTopHint,
+        )
+        win.setObjectName("WidgetInspectorWindow")
+        win.setWindowTitle("控件调试 · 点击控件复制全部信息")
+        win.resize(520, 380)
+        layout = QVBoxLayout(win)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(8)
+
+        self.info_label = QLabel("把鼠标移到界面上，点击任意控件即可查看信息")
+        self.info_label.setObjectName("InspectorInfo")
+        self.info_label.setWordWrap(True)
+        self.info_label.setAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
+        )
+        self.info_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        layout.addWidget(self.info_label, 1)
+
+        name_row = QHBoxLayout()
+        self.name_edit = QLineEdit()
+        self.name_edit.setObjectName("InspectorName")
+        self.name_edit.setReadOnly(True)
+        self.name_edit.setPlaceholderText("控件名称（objectName）")
+        name_row.addWidget(self.name_edit, 1)
+        copy_btn = QPushButton("复制名称")
+        copy_btn.setObjectName("InspectorCopyName")
+        copy_btn.clicked.connect(self._copy_from_edit)
+        name_row.addWidget(copy_btn)
+        layout.addLayout(name_row)
+
+        button_row = QHBoxLayout()
+        copy_all_btn = QPushButton("复制全部信息")
+        copy_all_btn.setObjectName("InspectorCopy")
+        copy_all_btn.clicked.connect(self._copy_info)
+        button_row.addWidget(copy_all_btn)
+        button_row.addStretch(1)
+        close_btn = QPushButton("关闭调试")
+        close_btn.setObjectName("InspectorClose")
+        close_btn.clicked.connect(win.close)
+        button_row.addWidget(close_btn)
+        layout.addLayout(button_row)
+
+        hint = QLabel("点击控件即把上方显示的全部信息复制到剪贴板；关闭本窗口退出调试。")
+        hint.setObjectName("InspectorHint")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        win.closed.connect(self.deactivate)
+        return win
+
+    def _copy_from_edit(self) -> None:
+        text = self.name_edit.text().strip()
+        if text:
+            QApplication.clipboard().setText(text)
+            if hasattr(self.host, "status_label"):
+                self.host.status_label.setText(f"已复制控件名称：{text}")
+
+    def _copy_info(self) -> None:
+        """复制调试窗口里显示的全部内容（类名 / 名称 / 文本 / 尺寸 …）。"""
+
+        text = self.info_label.text().strip()
+        if text:
+            QApplication.clipboard().setText(text)
+            if hasattr(self.host, "status_label"):
+                self.host.status_label.setText("已复制控件调试信息")
+
+    # ---- 开关 ---------------------------------------------------------------
+    def activate(self) -> None:
+        if self.enabled:
+            self.window.show()
+            self.window.raise_()
+            return
+        self.enabled = True
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+            self._prev_cursor = app.overrideCursor()
+            app.setOverrideCursor(QCursor(Qt.CursorShape.CrossCursor))
+        self.info_label.setText("把鼠标移到界面上，点击任意控件即可查看信息")
+        self.name_edit.clear()
+        self.window.show()
+        self.window.raise_()
+
+    def deactivate(self) -> None:
+        if not self.enabled:
+            if self.window.isVisible():
+                self.window.hide()
+            return
+        self.enabled = False
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
+            app.restoreOverrideCursor()
+        self._highlight.hide()
+        self._current = None
+        if self.window.isVisible():
+            self.window.hide()
+        # 同步菜单勾选状态（阻塞信号，避免再次回调到本方法）。
+        action = getattr(self.host, "debug_action", None)
+        if action is not None and action.isChecked():
+            action.blockSignals(True)
+            action.setChecked(False)
+            action.blockSignals(False)
+        if hasattr(self.host, "status_label"):
+            self.host.status_label.setText("控件调试已关闭")
+
+    # ---- 工具 ---------------------------------------------------------------
+    @staticmethod
+    def _widget_at(pos: QPoint) -> QWidget | None:
+        widget = QApplication.widgetAt(pos)
+        # 忽略高亮层自身（已设置鼠标穿透，一般不会被命中，这里再兜一层）。
+        while widget is not None and widget.objectName() == "WidgetInspectorHighlight":
+            widget.hide()
+            widget = QApplication.widgetAt(pos)
+        return widget
+
+    def _is_own(self, widget: QWidget | None) -> bool:
+        """是否属于调试窗口自身（用于放行其内部按钮操作）。"""
+
+        return widget is not None and (
+            widget is self.window or self.window.isAncestorOf(widget)
+        )
+
+    @staticmethod
+    def _name_of(widget: QWidget) -> str:
+        return widget.objectName() or type(widget).__name__
+
+    @staticmethod
+    def _text_of(widget: QWidget) -> str:
+        """控件自身显示的文字（文本 / 标题 / 占位提示 / 当前选中项）。"""
+
+        for attr in ("text", "windowTitle", "title", "placeholderText", "currentText"):
+            getter = getattr(widget, attr, None)
+            if not callable(getter):
+                continue
+            try:
+                value = getter()
+            except Exception:
+                continue
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return ""
+
+    @classmethod
+    def _children_text(cls, widget: QWidget, limit: int = 24) -> str:
+        """容器控件里所有可见子控件的文字（拼成一行）。
+
+        点到表格、卡片这种没有自身文字的控件时，把里面显示的文字都带上，
+        才能完整反映“界面上看到的内容”。
+        """
+
+        pieces: list[str] = []
+        for child in widget.findChildren(QWidget):
+            if len(pieces) >= limit:
+                break
+            if not child.isVisible():
+                continue
+            text = cls._text_of(child)
+            if text:
+                pieces.append(text.replace("\n", " ").strip())
+        return " / ".join(pieces)
+
+    @classmethod
+    def _info_text(cls, widget: QWidget) -> str:
+        """调试窗口里显示的内容：类名 / objectName / 文本 / 尺寸 / 位置。"""
+
+        cls_name = type(widget).__name__
+        name = widget.objectName() or "(无 objectName)"
+        lines = [f"类名：{cls_name}", f"objectName：{name}"]
+        text = cls._text_of(widget)
+        if text:
+            lines.append(f"文本：{text}")
+        else:
+            extra = cls._children_text(widget)
+            if extra:
+                lines.append(f"里面的文字：{extra}")
+        if callable(getattr(widget, "toolTip", None)):
+            tip = widget.toolTip().strip()
+            if tip:
+                lines.append(f"提示：{tip}")
+        size = widget.size()
+        lines.append(f"尺寸：{size.width()}×{size.height()}")
+        origin = widget.mapToGlobal(QPoint(0, 0))
+        lines.append(f"位置：({origin.x()}, {origin.y()})")
+        return "\n".join(lines)
+
+    def _pick(self, widget: QWidget) -> None:
+        """选中控件：窗口里显示全部信息，并整体复制到剪贴板。"""
+
+        self._current = widget
+        info = self._info_text(widget)
+        self.info_label.setText(info)
+        name = self._name_of(widget)
+        self.name_edit.setText(name)
+        # 复制的是上方显示的全部内容（不只是控件名）。
+        QApplication.clipboard().setText(info)
+        # 单击立刻给出反馈：高亮框停在选中的控件上，调试窗口置顶显示。
+        origin = widget.mapToGlobal(QPoint(0, 0))
+        self._highlight.setGeometry(
+            origin.x(), origin.y(), widget.width(), widget.height()
+        )
+        self._highlight.show()
+        self._highlight.raise_()
+        self.window.show()
+        self.window.raise_()
+        if hasattr(self.host, "status_label"):
+            self.host.status_label.setText(
+                f"控件调试：{type(widget).__name__} · 已复制全部信息"
+            )
+
+    # ---- 事件过滤 -----------------------------------------------------------
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if not self.enabled:
+            return False
+        etype = event.type()
+        if etype == QEvent.Type.MouseMove:
+            try:
+                pos = event.globalPosition().toPoint()
+            except Exception:
+                return False
+            widget = self._widget_at(pos)
+            if widget is not None and not self._is_own(widget):
+                self._current = widget
+                origin = widget.mapToGlobal(QPoint(0, 0))
+                self._highlight.setGeometry(
+                    origin.x(), origin.y(), widget.width(), widget.height()
+                )
+                self._highlight.show()
+                self._highlight.raise_()
+            return False
+        if etype in (
+            QEvent.Type.MouseButtonPress,
+            QEvent.Type.MouseButtonDblClick,
+        ):
+            widget = obj if isinstance(obj, QWidget) else None
+            if widget is None:
+                try:
+                    widget = self._widget_at(event.globalPosition().toPoint())
+                except Exception:
+                    return False
+            if widget is None:
+                return False
+            if self._is_own(widget):
+                return False  # 放行调试窗口自身的按钮/输入框
+            self._pick(widget)
+            # 拦截按下与双击，避免误触被检查的控件（按钮不会进入按下状态）。
+            return True
+        if etype == QEvent.Type.MouseButtonRelease:
+            # 光拦截“按下”不够：按钮可能只等释放事件就触发（例如某些
+            # QToolButton/菜单项）。调试模式下把所有释放事件也吃掉，
+            # 这样单击只会在调试窗口里给出反馈，不会真的执行控件操作。
+            widget = obj if isinstance(obj, QWidget) else None
+            if widget is None:
+                try:
+                    widget = self._widget_at(event.globalPosition().toPoint())
+                except Exception:
+                    return False
+            if widget is None or self._is_own(widget):
+                return False
+            return True
+        return False
+
+
 class MainWindow(QMainWindow):
     def __init__(
         self,
@@ -3949,7 +4377,7 @@ class MainWindow(QMainWindow):
             "也可以在搜索记录的“设为定时任务”中创建。"
         )
         self.has_history = False
-        self._empty_message = "输入关键字并开始搜索"
+        self._empty_message = ""
         self._live_counts = self._empty_counts()
         self._shortcuts: list[QShortcut] = []
         self._did_initial_show_refresh = False
@@ -4019,9 +4447,7 @@ class MainWindow(QMainWindow):
         self._update_result_count()
         self._update_history_actions()
         self._setup_task_polling()
-        self.status_label.setText(
-            "就绪。输入关键字后开始搜索；每次搜索会自动保存到本地历史。"
-        )
+        self.status_label.setText("")
 
     # ------------------------------------------------------------------ UI ---
     @staticmethod
@@ -4036,10 +4462,10 @@ class MainWindow(QMainWindow):
         }
 
     def _build_ui(self) -> None:
-        # 主窗口标题栏不再出现应用图标与“文件搜索”字样；系统托盘图标和
-        # 关于页里的应用介绍保持不变（它们是独立入口，不是窗口本身）。
+        # 主窗口标题栏显示应用图标（此前后续被 setWindowIcon(QIcon()) 清空，
+        # 导致标题栏与任务栏没有图标）。
         self.setWindowTitle("历史记录与变更追踪")
-        self.setWindowIcon(QIcon())
+        self.setWindowIcon(build_app_icon())
         screen = QApplication.primaryScreen()
         if screen is not None:
             available = screen.availableGeometry()
@@ -4145,6 +4571,10 @@ class MainWindow(QMainWindow):
         root_layout.addLayout(self._build_footer())
 
         self.setCentralWidget(central)
+        # 说明性文字（HintLabel / PanelTitle）全部去掉，连占位空白一并收掉。
+        self._strip_explanatory_labels()
+        # 调试用控件选择器（帮助 → 控件调试模式）：默认关闭。
+        self._inspector = _WidgetInspector(self)
         self._build_menu()
         self._install_shortcuts()
 
@@ -4160,6 +4590,23 @@ class MainWindow(QMainWindow):
         self.close_to_tray_checkbox.toggled.connect(self._on_close_to_tray_toggled)
         self.autostart_checkbox.toggled.connect(self._on_autostart_toggled)
 
+    def _strip_explanatory_labels(self) -> None:
+        """去掉界面上的说明性文字（HintLabel / PanelTitle 等）。
+
+        做法是清空文字并隐藏：Qt 的布局会跳过隐藏控件，原来那一行自然收掉，
+        不会留下空白。标签对象本身保留，其它代码里的 setText / setVisible
+        仍可正常工作（即使被重新显示，也只是一块空白，不再冒出说明文字）。
+        作为堆叠页使用的标签只清空文字，显隐仍交给页面逻辑，避免打乱页序。
+        """
+
+        for label in self.findChildren(QLabel):
+            if label.objectName() not in _EXPLANATORY_LABELS:
+                continue
+            label.setText("")
+            if isinstance(label.parentWidget(), QStackedWidget):
+                continue
+            label.hide()
+
     def _build_header(self) -> QHBoxLayout:
         header = QHBoxLayout()
         header.setSpacing(0)
@@ -4173,8 +4620,10 @@ class MainWindow(QMainWindow):
         self.run_activity_label = QPushButton("")
         self.run_activity_label.setObjectName("GhostButton")
         self.run_activity_label.setVisible(False)
-        self.run_activity_label.setToolTip("正在运行的搜索与复制任务数量；点击查看搜索结果")
-        self.run_activity_label.clicked.connect(lambda: self._show_tab("results"))
+        self.run_activity_label.setToolTip(
+            "点开查看全部任务（搜索 / 复制），点其中一项直接切到对应标签页"
+        )
+        self.run_activity_label.clicked.connect(self._show_run_menu)
         header.addWidget(self.run_activity_label)
         return header
 
@@ -4315,7 +4764,7 @@ class MainWindow(QMainWindow):
         layout.addLayout(buttons)
 
         self.quiet_state_label = QLabel("")
-        self.quiet_state_label.setObjectName("HintLabel")
+        self.quiet_state_label.setObjectName("QuietStatus")
         self.quiet_state_label.setWordWrap(True)
         layout.addWidget(self.quiet_state_label)
 
@@ -4507,13 +4956,12 @@ class MainWindow(QMainWindow):
         button_row.addWidget(self.stop_button)
         grid.addLayout(button_row, 3, 0, 1, 4)
 
-        self.search_hint = QLabel(
-            "多个关键词用 | 分隔（正则模式用 | 表示“或”）。"
-            "当前目录内的同关键词历史会被合并对比；历史中有但本次未找到的文件会标为已删除。"
-        )
+        # 搜索页不再显示说明性文字；保留对象仅为兼容既有代码引用，且隐藏、
+        # 不进入布局，避免留下空白行。
+        self.search_hint = QLabel("")
         self.search_hint.setObjectName("HintLabel")
         self.search_hint.setWordWrap(True)
-        grid.addWidget(self.search_hint, 4, 0, 1, 4)
+        self.search_hint.setVisible(False)
 
         self.root_edit.returnPressed.connect(self.start_search)
         self.query_edit.returnPressed.connect(self.start_search)
@@ -4581,7 +5029,7 @@ class MainWindow(QMainWindow):
         )
 
         self.schedule_status_label = QLabel("")
-        self.schedule_status_label.setObjectName("HintLabel")
+        self.schedule_status_label.setObjectName("ScheduleStatus")
         self.schedule_status_label.setWordWrap(True)
         layout.addWidget(self.schedule_status_label)
 
@@ -5396,21 +5844,9 @@ class MainWindow(QMainWindow):
             on_close=self._on_copy_tab_closed,
         )
         self.copy_results_tabs.close_requested = self._on_copy_tab_close_requested
-        self.copy_results_placeholder_label = QLabel(
-            "开始复制后，每个复制任务会在这里单独占一个标签页；\n"
-            "可以同时运行多个复制任务，定时复制的任务会带“定时任务”标识。\n"
-            "关闭标签页会停止对应的任务。"
-        )
-        self.copy_results_placeholder_label.setObjectName("HintLabel")
-        self.copy_results_placeholder_label.setAlignment(
-            Qt.AlignmentFlag.AlignCenter
-        )
-        self.copy_results_placeholder_label.setWordWrap(True)
-        # 没有任务时隐藏标签栏，显示提示文字；有任务后反过来。
+        # 没有任务时隐藏标签栏；不再放透明占位层（它会挡住控件调试的点击）。
         self.copy_results_tabs.tabBar().setVisible(False)
         layout.addWidget(self.copy_results_tabs, 1)
-        # 提示文字盖在标签页区上（不进布局，避免留出空白）。
-        self.copy_results_tabs.set_empty_overlay(self.copy_results_placeholder_label)
 
         # 每个任务标签页内已有“打开目标文件夹”，这里不再重复放一个。
         self.copy_result_open_button = QPushButton("打开目标文件夹")
@@ -5433,6 +5869,8 @@ class MainWindow(QMainWindow):
         self.copy_results_tabs.currentChanged.connect(self._sync_run_flags)
         self._set_copy_running(False)
         self._update_copy_tab_tools()
+        # 没有复制任务时收起标签栏与最小高度，不在页面上留一块空白。
+        self.copy_results_tabs.update_empty_overlay()
         return page
     def _build_copy_runs_tab(self) -> QWidget:
         page = PlainPage()
@@ -5767,10 +6205,8 @@ class MainWindow(QMainWindow):
         elif table.rowCount() and table.currentRow() < 0:
             table.selectRow(0)
         if hasattr(self, "copy_task_stack"):
-            self.copy_task_stack.setCurrentWidget(
-                self.copy_task_table if table.rowCount()
-                else self.copy_task_empty_label
-            )
+            # 同上：空仓时也显示表格，不再切到没有文字的占位页。
+            self.copy_task_stack.setCurrentWidget(self.copy_task_table)
         self._update_copy_task_buttons()
 
     def _update_schedule_badge(self) -> None:
@@ -6264,7 +6700,11 @@ class MainWindow(QMainWindow):
         message_item = QTableWidgetItem(result.message)
         message_item.setToolTip(result.message)
         if result.size:
-            message_item.setText(f"{result.message} · {format_size(result.size)}")
+            size_text = format_size(result.size)
+            # 没有附加说明时不要留下一个孤零零的“· 1.5 MB”。
+            message_item.setText(
+                f"{result.message} · {size_text}" if result.message else size_text
+            )
         for column, item in enumerate(
             (status_item, file_item, dest_item, message_item)
         ):
@@ -6281,6 +6721,9 @@ class MainWindow(QMainWindow):
                 "mtime": mtime,
             }
         )
+        # property() 取回来的是列表副本，追加后要写回去，筛选用到的
+        # 路径 / 大小 / 修改时间才会跟着更新。
+        page.setProperty("rows", rows)
         self._set_copy_page_label(
             page, "log_hint", f"本次 {table.rowCount():,} 个文件"
         )
@@ -6708,17 +7151,7 @@ class MainWindow(QMainWindow):
         self.results_tabs.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum
         )
-        self.results_placeholder_label = QLabel(
-            "开始搜索后，每个任务会在这里单独占一个标签页；\n"
-            "可以同时运行多个搜索，定时任务触发的任务会带“定时任务”标识。\n"
-            "关闭标签页会停止对应的任务。"
-        )
-        self.results_placeholder_label.setObjectName("HintLabel")
-        self.results_placeholder_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.results_placeholder_label.setWordWrap(True)
-        # 旧代码通过 results_placeholder_stack 控制占位是否显示，保留该属性。
-        self.results_placeholder_stack = self.results_placeholder_label
-        # 提示不进页面布局，只浮动盖在标签页区上；没有任务时标签栏隐藏。
+        # 没有任务时标签栏隐藏；不再放透明占位层（它会挡住控件调试的点击）。
         self.results_tabs.tabBar().setVisible(False)
 
         # 筛选：所有筛选条件收进按钮弹层，结果列表占满剩余高度。
@@ -6746,21 +7179,17 @@ class MainWindow(QMainWindow):
         stats_row.addWidget(self.result_filter_button)
         layout.addLayout(stats_row)
 
-        self.comparison_label = WrapLabel(
-            "尚未进行搜索。完成搜索后，这里会显示本次搜索合并了哪些历史记录。"
-        )
+        # 对比说明属于描述性文字，已移除：保留对象仅为兼容既有引用，
+        # 隐藏且不加入布局，避免在统计行与结果区之间留下空白。
+        self.comparison_label = WrapLabel("")
         self.comparison_label.setObjectName("ComparisonLabel")
-        # 对比说明只占自身文字高度，不参与垂直拉伸：否则窗口变高时它会
-        # 撑出一大块空白，把下面的结果区推得很远。
         cp = self.comparison_label.sizePolicy()
         cp.setVerticalPolicy(QSizePolicy.Policy.Fixed)
         self.comparison_label.setSizePolicy(cp)
-        layout.addWidget(self.comparison_label)
+        self.comparison_label.setVisible(False)
 
         # 标签页区按内容高度占位（列表本身至少 400px），页面负责整体滚动。
         layout.addWidget(self.results_tabs)
-        # 提示文字盖在标签页区上（不进布局，避免留出空白）。
-        self.results_tabs.set_empty_overlay(self.results_placeholder_label)
         self.results_model = ResultsTableModel(self)
         self.results_table = ResultsView()
         self.results_table.setModel(self.results_model)
@@ -6804,6 +7233,8 @@ class MainWindow(QMainWindow):
             self._clear_finished_result_runs
         )
         self._update_result_tab_tools()
+        # 没有任务时把标签区高度收成 0（占位层已去掉），避免结果页上方留白。
+        self.results_tabs.update_empty_overlay()
         return page
 
     def _build_stats_row(self) -> QHBoxLayout:
@@ -6945,6 +7376,8 @@ class MainWindow(QMainWindow):
         )
         history_header = self.history_runs_table.horizontalHeader()
         history_header.setMinimumSectionSize(56)
+        # 状态列写的是“手动 · 已保存”这类短句，列太窄会换行成两截被截断。
+        self.history_runs_table.setWordWrap(False)
         history_header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
         history_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
         history_header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
@@ -6953,7 +7386,7 @@ class MainWindow(QMainWindow):
         self.history_runs_table.setColumnWidth(0, 150)
         self.history_runs_table.setColumnWidth(1, 74)
         self.history_runs_table.setColumnWidth(3, 90)
-        self.history_runs_table.setColumnWidth(4, 78)
+        self.history_runs_table.setColumnWidth(4, 112)
         # 每个列表至少 400px 高，只上下滑动。
         configure_table_list(self.history_runs_table)
         self.history_runs_table.itemSelectionChanged.connect(
@@ -7296,9 +7729,6 @@ class MainWindow(QMainWindow):
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
         )
         footer.addWidget(self.status_label, 1)
-        shortcut_hint = QLabel("Ctrl+F 关键字 · F5 搜索 · Esc 停止")
-        shortcut_hint.setObjectName("HintLabel")
-        footer.addWidget(shortcut_hint, 0, Qt.AlignmentFlag.AlignRight)
         return footer
 
     def _build_menu(self) -> None:
@@ -7349,6 +7779,31 @@ class MainWindow(QMainWindow):
         about_action = QAction("关于文件搜索", self)
         about_action.triggered.connect(lambda: self.open_help(4))
         help_menu.addAction(about_action)
+        help_menu.addSeparator()
+        self.debug_action = QAction("控件调试窗口…", self)
+        self.debug_action.setCheckable(True)
+        self.debug_action.setChecked(False)
+        self.debug_action.setToolTip(
+            "打开一个独立调试窗口：鼠标变十字，悬停高亮控件，"
+            "点击把上方显示的全部信息复制到剪贴板；关闭调试窗口即退出"
+        )
+        self.debug_action.setShortcut(QKeySequence("Ctrl+D"))
+        self.debug_action.toggled.connect(self._on_debug_toggled)
+        help_menu.addAction(self.debug_action)
+
+    def _on_debug_toggled(self, enabled: bool) -> None:
+        """切换控件调试模式：打开/关闭独立调试窗口。"""
+
+        inspector = getattr(self, "_inspector", None)
+        if inspector is None:
+            return
+        if enabled:
+            inspector.activate()
+            self.status_label.setText(
+                "控件调试已开启：点击控件复制全部信息；关闭调试窗口即退出"
+            )
+        else:
+            inspector.deactivate()
 
     def _install_shortcuts(self) -> None:
         bindings = (
@@ -8430,15 +8885,29 @@ class MainWindow(QMainWindow):
     def _set_run_page_status(run: TaskRun, state: str) -> None:
         hint = run.page.property("run_hint") if run.page is not None else None
         if isinstance(hint, QLabel):
-            hint.setText(
-                {
-                    "running": "运行中，关闭标签页可停止",
-                    "stopping": "正在停止，关闭后会保留已有结果",
-                    "done": "已结束",
-                    "canceled": "已停止",
-                    "failed": "失败",
-                }.get(state, "")
-            )
+            text = {
+                "running": "运行中",
+                "stopping": "停止中",
+                "done": "已结束",
+                "canceled": "已停止",
+                "failed": "失败",
+            }.get(state, "")
+            hint.setText(text)
+            hint.setVisible(bool(text))
+        # 复制页标题旁的“正在复制…”徽章同样是状态，任务结束后必须收起，
+        # 否则会把“已结束”和一个还在“正在复制”的标签同时显示出来。
+        badge = run.page.property("run_badge") if run.page is not None else None
+        if (
+            isinstance(badge, QLabel)
+            and run.page is not None
+            and run.page.property("badge_is_status")
+        ):
+            badge_text = {
+                "running": "正在复制…",
+                "stopping": "正在停止…",
+            }.get(state, "")
+            badge.setText(badge_text)
+            badge.setVisible(bool(badge_text))
 
     def _update_run_badges(self) -> None:
         if not hasattr(self, "_runs"):
@@ -8446,12 +8915,75 @@ class MainWindow(QMainWindow):
         self._update_result_tab_tools()
         if hasattr(self, "copy_results_tabs"):
             self._update_copy_tab_tools()
+        # 标签底色跟着任务状态走：运行中淡绿、停止浅红、结束白色。
+        states = {key: run.state for key, run in self._runs.items()}
+        for tabs in (
+            getattr(self, "results_tabs", None),
+            getattr(self, "copy_results_tabs", None),
+        ):
+            if tabs is not None:
+                tabs.set_states(states)
         if hasattr(self, "run_activity_label"):
             active = len(self._active_runs())
-            self.run_activity_label.setText(
-                f"运行中的任务 {active} 个" if active else ""
-            )
+            if active:
+                search = sum(1 for run in self._active_runs() if run.is_search)
+                copy = active - search
+                detail = []
+                if search:
+                    detail.append(f"搜索 {search}")
+                if copy:
+                    detail.append(f"复制 {copy}")
+                self.run_activity_label.setText(
+                    f"运行中的任务 {active} 个（{' · '.join(detail)}）"
+                )
+            else:
+                self.run_activity_label.setText("")
             self.run_activity_label.setVisible(bool(active))
+
+    def _show_run_menu(self) -> None:
+        """点“运行中的任务”按钮：列出全部任务，点一项切到对应标签页。"""
+
+        runs = sorted(
+            self._runs.values(), key=lambda run: (not run.active, run.created_at)
+        )
+        menu = QMenu(self)
+        if not runs:
+            empty = menu.addAction("当前没有任务")
+            empty.setEnabled(False)
+        else:
+            for run in runs:
+                state = {
+                    "running": "运行中",
+                    "stopping": "停止中",
+                    "done": "已结束",
+                    "canceled": "已停止",
+                    "failed": "失败",
+                }.get(run.state, run.state)
+                kind = "搜索" if run.is_search else "复制"
+                action = menu.addAction(
+                    f"{kind} · {_shorten(run.title, 30)} · {state}"
+                )
+                action.setToolTip(run.detail)
+                action.triggered.connect(
+                    lambda _checked=False, key=run.key: self._jump_to_run(key)
+                )
+        button = self.run_activity_label
+        menu.exec(button.mapToGlobal(QPoint(0, button.height())))
+
+    def _jump_to_run(self, key: str) -> None:
+        """切到某个任务所在的标签页（搜索或复制）。"""
+
+        run = self._runs.get(key)
+        if run is None:
+            return
+        if run.is_search:
+            self._show_tab("search")
+            self._select_segment(self.search_segments, 1)
+            self.results_tabs.show_page(key)
+        else:
+            self._show_tab("copy")
+            self._select_segment(self.copy_segments, 1)
+            self.copy_results_tabs.show_page(key)
 
     def _update_result_tab_tools(self) -> None:
         tabs = getattr(self, "results_tabs", None)
@@ -8524,9 +9056,21 @@ class MainWindow(QMainWindow):
                     return
             run.closing = True
             self._set_run_page_status(run, "stopping")
+            # 根因修复：关闭标签页必须立即生效。此前这里只调用 worker.stop()
+            # 就 return，依赖工作线程结束后的 finished 回调来移除标签页；
+            # 一旦线程没有及时发 finished（扫描阻塞、信号丢失、对象被提前
+            # deleteLater），标签页就永远关不掉，表现为“点叉没反应”。
+            # 现在的做法：停 worker 后当场把任务标记为结束并从 _runs / 标签栏
+            # 移除，用户看到的就是“点了就关”。worker 仍在后台安全收尾：
+            # 它的各业务信号槽都经 _running_for() 检查 active，run 已移除时
+            # 会直接返回，不会碰到已被 deleteLater 的页面。
             if run.worker is not None:
-                run.worker.stop()
-            self.status_label.setText(f"正在停止「{run.title}」…")
+                try:
+                    run.worker.stop()
+                except Exception:
+                    pass
+            self.status_label.setText(f"已停止并关闭「{run.title}」")
+            self._remove_run(key)
             return
         self._remove_run(key)
 
@@ -8561,7 +9105,7 @@ class MainWindow(QMainWindow):
             return
         self._live_counts = self._empty_counts()
         self._viewing_record_id = None
-        self._empty_message = "输入关键字并开始搜索"
+        self._empty_message = ""
         self._update_counts()
         self._update_result_count()
         self._update_placeholder()
@@ -8684,13 +9228,12 @@ class MainWindow(QMainWindow):
         page_layout = page.layout
         page.setProperty("run_key", run.key)
         title = f"{'定时 ' if run.automated else ''}{_shorten(display_query(options.term), 26)}"
-        header, title_label, badge = result_header(
+        header, title_label, badge, hint_label = result_header(
             title,
             automated=run.automated,
             badge_text="共 0 条",
             hint="运行中" if run.active else "",
         )
-        hint_label = header.itemAt(header.count() - 1).widget()
         page.setProperty("run_title_label", title_label)
         page.setProperty("run_badge", badge)
         page.setProperty("run_hint", hint_label)
@@ -8711,9 +9254,11 @@ class MainWindow(QMainWindow):
         label = QLabel("")
         label.setObjectName("ComparisonLabel")
         label.setWordWrap(True)
-        label.setText("正在准备搜索…" if run.active else "")
         page.setProperty("comparison_label", label)
+        # 不再显示对比说明，但必须挂到布局里以获得父对象、避免被回收；
+        # 隐藏的控件不参与布局计算，因此不会在结果表上方留下空白行。
         page_layout.addWidget(label)
+        label.setVisible(False)
         run.model = model
         run.table = table
         return page
@@ -8723,14 +9268,16 @@ class MainWindow(QMainWindow):
         page = PlainPage()
         page_layout = page.layout
         page.setProperty("run_key", run.key)
-        header, title_label, _badge = result_header(
+        header, title_label, badge_label, hint_label = result_header(
             f"{'定时 ' if run.automated else ''}{_shorten(run.title, 30)}",
             automated=run.automated,
             badge_text="正在复制…" if run.active else "",
             hint="运行中" if run.active else "",
         )
-        hint_label = header.itemAt(header.count() - 1).widget()
         page_layout.addLayout(header)
+        # 这个徽章是任务状态（不是条数），任务结束后要能收起。
+        page.setProperty("run_badge", badge_label)
+        page.setProperty("badge_is_status", True)
 
         # 进度区三段一行一个：扫描 / 整体复制 / 单个文件。
         progress_layout = page_layout
@@ -8749,7 +9296,8 @@ class MainWindow(QMainWindow):
             phase.setObjectName("CopyPhaseLabel")
             phase.setFixedWidth(fixed_phase_width)
             counters = StableLabel("")
-            counters.setObjectName("HintLabel")
+            # 进度计数是实时数据，独立命名以免被说明文字清理掉。
+            counters.setObjectName("CopyCounters")
             counters.setAlignment(
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
             )
@@ -8798,7 +9346,7 @@ class MainWindow(QMainWindow):
         file_phase.setObjectName("CopyPhaseLabel")
         file_phase.setFixedWidth(96)
         file_counters = StableLabel("")
-        file_counters.setObjectName("HintLabel")
+        file_counters.setObjectName("CopyFileCounters")
         file_counters.setMinimumWidth(150)
         file_counters.setAlignment(
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
@@ -8807,7 +9355,7 @@ class MainWindow(QMainWindow):
             QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
         )
         current_label = StableLabel("")
-        current_label.setObjectName("HintLabel")
+        current_label.setObjectName("CopyCurrent")
         current_label.setSizePolicy(
             QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
         )
@@ -8830,7 +9378,7 @@ class MainWindow(QMainWindow):
         progress_layout.addLayout(file_head)
 
         speed_label = StableLabel("")
-        speed_label.setObjectName("HintLabel")
+        speed_label.setObjectName("CopySpeed")
         speed_label.setMinimumWidth(200)
         speed_label.setAlignment(
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
@@ -8901,7 +9449,7 @@ class MainWindow(QMainWindow):
         page_layout.addLayout(bottom)
 
         page.setProperty("run_title_label", title_label)
-        page.setProperty("run_badge", _badge)
+        page.setProperty("run_badge", badge_label)
         page.setProperty("run_hint", hint_label)
         page.setProperty("scan_phase_label", scan_phase)
         page.setProperty("scan_counters_label", scan_counters)
@@ -9235,6 +9783,10 @@ class MainWindow(QMainWindow):
             self._refresh_scheduled_task_runs()
         if run.closing:
             self._remove_run(run.key)
+        # 底部那条不确定态进度线只在搜索进行时显示；搜索结束后此前一直
+        # 留着，会让整个程序看起来永远在“忙”。仍有并行搜索时才保留。
+        if not any(item.is_search and item.active for item in self._runs.values()):
+            self.progress_bar.setVisible(False)
         self._update_history_actions()
         if self._current_search_run() is run:
             self._update_placeholder()
@@ -9628,9 +10180,9 @@ class MainWindow(QMainWindow):
         self.schedule_stack.setCurrentIndex(
             1 if self._schedule_category == "copy" else 0
         )
-        self.schedule_page_stack.setCurrentWidget(
-            self.schedule_list if tasks else self.schedule_empty_label
-        )
+        # 空仓提示文字已移除，没有任务时直接显示空表格（列头仍在），
+        # 比留一整块白板更有信息量。
+        self.schedule_page_stack.setCurrentWidget(self.schedule_list)
         if tasks and self._selected_scheduled_task() is None and table.rowCount():
             table.selectRow(0)
         self._on_schedule_selection_changed()
@@ -10294,24 +10846,8 @@ class MainWindow(QMainWindow):
             tree.blockSignals(False)
 
         self._update_history_empty_state()
-        if not total:
-            if source == "schedule":
-                self.history_empty_label.setText(
-                    "还没有定时任务执行记录。\n定时任务每次执行都会在这里留下一条独立快照。"
-                )
-            elif source == "manual":
-                self.history_empty_label.setText(
-                    "还没有手动搜索记录。\n关闭“合并”后每次手动搜索都会单独保存。"
-                )
-            else:
-                self.history_empty_label.setText(
-                    "还没有搜索记录。\n完成第一次搜索后，记录会出现在这里。"
-                )
-        elif not self._history_groups and self._history_keyword:
-            self.history_empty_label.setText(
-                f"没有符合“{_shorten(self._history_keyword, 24)}”的记录。\n"
-                "点“筛选”清除条件后可以看到全部记录。"
-            )
+        # 空仓提示文字已从界面上移除：这里只保留一块空白占位，不再写说明文字。
+        self.history_empty_label.setText("")
         self._refresh_history_runs()
         self._update_history_actions()
 
@@ -10331,12 +10867,12 @@ class MainWindow(QMainWindow):
         return kept
 
     def _update_history_empty_state(self) -> None:
-        """空仓时隐藏 splitter，有记录时恢复左栏与右侧运行记录。"""
+        """没有记录时也保留左右两栏（空的树 + 空表头），不留整块白板。"""
 
         has_records = self._history_total > 0
         self.has_history = has_records
-        self.history_splitter.setVisible(has_records)
-        self.history_empty_label.setVisible(not has_records)
+        self.history_splitter.setVisible(True)
+        self.history_empty_label.setVisible(False)
 
     def _make_group_item(self, group: HistoryGroup) -> QTreeWidgetItem:
         latest = group.latest
@@ -10408,11 +10944,10 @@ class MainWindow(QMainWindow):
         try:
             table.setRowCount(0)
             if group is None:
-                self.history_runs_title.setText("选中左侧分组后显示运行记录")
+                # 没有选中分组时也直接显示空表格（列头仍在），不留整块白板；
+                # 原来的“单击左侧分组…”说明文字已从界面移除。
                 if hasattr(self, "history_runs_stack"):
-                    self.history_runs_stack.setCurrentWidget(
-                        self.history_runs_placeholder
-                    )
+                    self.history_runs_stack.setCurrentWidget(table)
                 return
             self._last_history_group_key = group.key
             if hasattr(self, "history_runs_stack"):
@@ -10775,7 +11310,7 @@ class MainWindow(QMainWindow):
         self._update_counts()
         self._update_result_count()
         self._viewing_record_id = None
-        self._empty_message = "输入关键字并开始搜索"
+        self._empty_message = ""
         self._update_placeholder()
         self.comparison_label.setText("尚未进行搜索。完成搜索后，这里会显示对比信息。")
         self.status_label.setText(message)
@@ -11132,6 +11667,9 @@ class MainWindow(QMainWindow):
             ):
                 table.setItem(row, column, item)
         table.blockSignals(False)
+        # 只在“全部收藏”时显示“收藏夹”列：点开某个分类后，列表里的文件
+        # 都属于这个分类，再写一遍分类名是多余的。
+        table.setColumnHidden(1, folder is not None)
         self.rename_favorite_folder_button.setEnabled(folder is not None)
         self.delete_favorite_folder_button.setEnabled(folder is not None)
 
@@ -11321,21 +11859,108 @@ class MainWindow(QMainWindow):
             )
             if folder is None:
                 folder = self.favorites.create_folder(sanitize_folder_name(chosen))
-            added, skipped, errors = self.favorites.add_files(folder, paths)
         except Exception as exc:
             self._show_error("收藏失败", str(exc))
             return
 
-        self._refresh_favorites_folders(select_id=folder.id)
-        self._show_tab("favorites")
-        parts = [f"已收藏 {len(added)} 个文件到「{folder.name}」"]
+        # 收藏本质是复制：放进“复制结果”里跑一个任务，进度、当前文件、
+        # 每个文件的结果都能看到，而且大文件不会卡住界面。
+        self._start_favorite_run(folder, paths)
+
+    def _start_favorite_run(
+        self, folder: FavoriteFolderRecord, paths: list[str]
+    ) -> None:
+        """在“复制结果”里为收藏文件开一个带进度的任务。"""
+
+        if self.favorites is None:
+            return
+        destination = str(self.favorites.folder_dir(folder))
+        source_root = str(Path(paths[0]).parent) if paths else destination
+        try:
+            options = CopyOptions(
+                source=source_root, destination=destination, mode="mirror"
+            )
+        except Exception:
+            options = CopyOptions(source=destination, destination=destination)
+        run = TaskRun(
+            key=self._new_run_key("copy", False),
+            kind="copy",
+            automated=False,
+            title=f"收藏 {len(paths)} 个文件 → {folder.name}",
+            created_at=time.time(),
+            detail=(
+                f"收藏到：{destination}\n"
+                f"共 {len(paths)} 个文件；原文件不会被移动。"
+            ),
+            payload={
+                "options": options,
+                "favorite": True,
+                "folder_id": folder.id,
+            },
+        )
+        page = self._run_page(run)
+        self._register_run(run)
+        pause_button = page.property("pause_button") if page is not None else None
+        if pause_button is not None:
+            # 收藏任务不支持暂停，别让按钮看起来可以点。
+            pause_button.setEnabled(False)
+            pause_button.hide()
+        # 直接跳到“复制结果”，让用户看到进度。
+        self._switch_subpage("copy_results")
+        self.copy_results_tabs.show_page(run.key)
+
+        worker = FavoriteCopyWorker(self.favorites, folder, paths, self)
+        run.worker = worker
+        worker.progress_ready.connect(self._on_copy_progress)
+        worker.file_ready.connect(self._on_copy_file_result)
+        worker.favorite_finished.connect(self._on_favorite_copy_finished)
+        worker.finished.connect(self._on_copy_thread_finished)
+        self._sync_run_flags()
+        self._update_run_badges()
+        worker.start()
+
+    def _on_favorite_copy_finished(self, payload: dict) -> None:
+        """收藏（复制）结束：更新标签页状态与收藏夹列表。"""
+
+        worker = self.sender()
+        run = self._running_for(worker)
+        folder = getattr(worker, "folder", None)
+        folder_id = getattr(folder, "id", None)
+        if run is None:
+            # 标签页已被关掉：文件已经复制/入库的部分仍要刷新列表。
+            if folder_id is not None:
+                self._refresh_favorites_folders(select_id=folder_id)
+            return
+        added = len(payload.get("added") or [])
+        skipped = len(payload.get("skipped") or [])
+        errors = payload.get("errors") or []
+        canceled = bool(payload.get("canceled"))
+        run.payload["failed"] = bool(payload.get("error")) and not added
+        self._mark_run_done(run)
+        if run.page is not None:
+            bar = run.page.property("progress_bar")
+            if bar is not None:
+                bar.setRange(0, 100)
+                bar.setValue(100)
+            self._set_copy_page_label(run.page, "phase_label", "收藏完成")
+            self._set_run_page_status(run, run.state)
+        self.copy_results_tabs.set_title(
+            run.key, f"{_shorten(run.title, 22)} · 已结束", run.detail
+        )
+        if folder_id is not None:
+            self._refresh_favorites_folders(select_id=folder_id)
+        parts = [f"已收藏 {added} 个文件到「{getattr(folder, 'name', '收藏夹')}」"]
         if skipped:
-            parts.append(f"跳过 {len(skipped)} 个已收藏文件")
+            parts.append(f"跳过 {skipped} 个已收藏文件")
         if errors:
             parts.append(f"{len(errors)} 个失败")
+        if canceled:
+            parts.append("已停止")
         self.status_label.setText("；".join(parts) + "。")
         if errors:
-            self._show_warning("部分文件未能收藏", "\n".join(errors[:12]))
+            self._show_warning("部分文件未能收藏", "\n".join(str(e) for e in errors[:12]))
+        if run.closing:
+            self._remove_run(run.key)
 
     # --------------------------------------------------------------- helpers ---
     def _describe_baseline_records(self, records) -> str:

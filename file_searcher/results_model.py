@@ -450,7 +450,7 @@ class ResultsTable(QTableView):
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
-        self._placeholder = "输入关键字并开始搜索"
+        self._placeholder = ""
         self.setShowGrid(False)
         self.setWordWrap(False)
         self.setAlternatingRowColors(True)

@@ -18,6 +18,7 @@ from .copier import (
     copy_entry,
 )
 from .core import format_size, now_iso
+from .favorites import FavoriteCancelled
 
 
 class CopyWorker(QThread):
@@ -281,3 +282,88 @@ class CopyWorker(QThread):
         except Exception as exc:
             traceback.print_exc()
             self.copy_failed.emit(f"复制过程中发生错误：{exc}")
+
+
+class FavoriteCopyWorker(QThread):
+    """把“收藏文件”的复制放到后台线程，并回报与复制任务一致的进度。
+
+    收藏会把文件复制到收藏夹目录，本质上也是一次复制。这里复用
+    ``CopyWorker`` 的信号字段，让收藏进度直接显示在“复制结果”的标签页上，
+    同时避免大文件复制把界面卡住。
+    """
+
+    progress_ready = pyqtSignal(object)
+    file_ready = pyqtSignal(object)
+    favorite_finished = pyqtSignal(object)
+
+    def __init__(self, manager, folder, paths, parent=None) -> None:
+        super().__init__(parent)
+        self.manager = manager
+        self.folder = folder
+        self.paths = list(paths)
+        self._stop_event = threading.Event()
+
+    # 与 CopyWorker 相同的控制接口：关闭标签页 = stop()。
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    def is_stop_requested(self) -> bool:
+        return self._stop_event.is_set()
+
+    def is_paused(self) -> bool:
+        return False
+
+    def pause(self) -> None:
+        pass
+
+    def resume(self) -> None:
+        pass
+
+    def _report(self, payload: dict) -> None:
+        self.progress_ready.emit(payload)
+        status = str(payload.get("status", ""))
+        if status not in {"copied", "skipped", "failed"}:
+            return
+        self.file_ready.emit(
+            CopyFileResult(
+                source=str(payload.get("source", "")),
+                destination=str(payload.get("target", "")),
+                status=status,
+                message=str(payload.get("message", "")),
+                size=int(payload.get("file_size") or 0),
+            )
+        )
+
+    def run(self) -> None:
+        try:
+            added, skipped, errors = self.manager.add_files(
+                self.folder,
+                self.paths,
+                progress=self._report,
+                should_stop=self._stop_event.is_set,
+            )
+        except FavoriteCancelled:
+            self.favorite_finished.emit(
+                {"canceled": True, "added": [], "skipped": [], "errors": []}
+            )
+            return
+        except Exception as exc:
+            traceback.print_exc()
+            self.favorite_finished.emit(
+                {
+                    "canceled": False,
+                    "error": str(exc),
+                    "added": [],
+                    "skipped": [],
+                    "errors": [str(exc)],
+                }
+            )
+            return
+        self.favorite_finished.emit(
+            {
+                "canceled": False,
+                "added": added,
+                "skipped": skipped,
+                "errors": errors,
+            }
+        )

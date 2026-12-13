@@ -196,7 +196,7 @@ class LaunchSplash(QWidget):
         painter.drawText(
             QRectF(card.left(), card.top() + 187, card.width(), 24),
             Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter,
-            "本地检索 · 变更追踪 · 收藏夹",
+            "本地检索 · 变更追踪 · 文件复制 · 收藏夹",
         )
 
         author_font = QFont("Microsoft YaHei UI", 9)

@@ -93,12 +93,22 @@ QLabel#FieldLabel {
     min-width: 62px;
 }
 
-QLabel#HintLabel {
+/* 说明性文字（QSS 里仍保留规则，界面上的实例已被统一移除）；后面几个
+   是功能性状态文字，沿用同样的浅灰小字样式。 */
+QLabel#HintLabel,
+QLabel#RunStatus,
+QLabel#CopyCounters,
+QLabel#CopyFileCounters,
+QLabel#CopyCurrent,
+QLabel#CopySpeed,
+QLabel#ScheduleStatus,
+QLabel#QuietStatus {
     color: #7C8A9E;
     font-size: 12px;
 }
 
-QLabel#PanelTitle {
+QLabel#PanelTitle,
+QLabel#RunTitle {
     color: #0F172A;
     font-size: 14px;
     font-weight: 700;
@@ -243,7 +253,9 @@ QTabWidget#RunTabs::pane {
 }
 
 QTabWidget#RunTabs QTabBar::tab {
-    background: #FFFFFF;
+    /* 底色由 _RunTabBar 自绘（运行中淡绿 / 停止浅红 / 结束白色），
+       这里必须是透明的，否则会把状态色盖住。 */
+    background: transparent;
     color: #4B5A70;
     border: 1px solid #E3E9F2;
     border-bottom: none;
@@ -261,7 +273,7 @@ QTabWidget#RunTabs QTabBar::tab:hover {
 }
 
 QTabWidget#RunTabs QTabBar::tab:selected {
-    background: #EAF1FF;
+    background: transparent;
     color: #1D4ED8;
     border-color: #BFDBFE;
     font-weight: 600;
@@ -874,16 +886,17 @@ QSplitter::handle {
     background: transparent;
 }
 
+/* 滚动条：在原 9px 基础上加粗到 3 倍（27px），更好点、也更容易看清位置。 */
 QScrollBar:vertical {
     background: transparent;
-    width: 9px;
+    width: 27px;
     margin: 2px;
 }
 
 QScrollBar::handle:vertical {
     background: #D3DDEB;
-    min-height: 28px;
-    border-radius: 4px;
+    min-height: 84px;
+    border-radius: 12px;
 }
 
 QScrollBar::handle:vertical:hover {
@@ -892,14 +905,14 @@ QScrollBar::handle:vertical:hover {
 
 QScrollBar:horizontal {
     background: transparent;
-    height: 9px;
+    height: 27px;
     margin: 2px;
 }
 
 QScrollBar::handle:horizontal {
     background: #D3DDEB;
-    min-width: 28px;
-    border-radius: 4px;
+    min-width: 84px;
+    border-radius: 12px;
 }
 
 QScrollBar::add-line, QScrollBar::sub-line {
